@@ -47,7 +47,7 @@ for need in ('appname', 'display_name', 'desc', 'changelog', 'arch', 'os_min_ver
     assert need in kv, 'manifest 缺字段: %s' % need
 assert b'\n' not in lines[2], 'desc 内含换行（详情页解析器不支持跨行，介绍会整段消失）'
 assert len(lines[2]) + 1 <= 2116, 'desc 超长 %d B（上限 2116）' % (len(lines[2]) + 1)
-print('manifest OK  行=%d  desc=%dB  appname=%s'
+print('manifest OK  行=%d  desc=%dB  %s'
       % (len(lines) - 1, len(lines[2]) + 1, kv['appname']))
 PY
 
