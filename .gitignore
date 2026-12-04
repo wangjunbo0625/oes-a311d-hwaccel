@@ -1,0 +1,44 @@
+# ---- 编译产物 ----
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+.mod/
+.tmp_versions/
+Module.symvers
+
+# ---- 二进制 / 库 ----
+*.so
+*.so.*
+*.a
+*.bin
+elf
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ---- 日志与备份 ----
+*.log
+*.bak
+*.bak_*
+*.orig
+*.rej
+*.disabled-*
+
+# ---- 构建目录 ----
+build/
+dist/
+_oss_build/

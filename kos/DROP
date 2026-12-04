@@ -1,0 +1,35 @@
+# c1278（fnOS 1.2.1202 / 内核 6.18.18.c1278-trim）模块集剔除清单
+# 语义：kos/<tag>/DROP 列出「包内相对路径」，安装期从解包目录里删掉 ——
+#       这些文件在本内核没有可用重编产物，留着会被 0.3 ABI 预检判为
+#       vermagic 不符 ⇒ 全局降级（连能用的 VPU 模块一起摘）。
+# 规则：只允许列 kos/ 之外的路径（kos/* 会被拒绝删除）。
+#
+# ---- 本内核有意保留（因此不列在这里）----
+#   vpu/ 四件 + clkfix + cavfix
+#   npu/kernel/galcore.ko        v6.2.15 恢复：6.4.6 已修好新 DT 的加载路径
+#                                （genpd 上电 + 解复位 + 64MB CMA + 补回 dma
+#                                allocator）；kos/c1278/npu/kernel/galcore.ko
+#                                是本内核重编版，会覆盖到该位置
+#   npu/kernel/zz-oes-npu-sram.conf  必须保留：modprobe 靠它带
+#                                mmu=0 powerManagement=0 sRAM=0xFF000000/1MB
+#                                contiguousSize=64MB 这组实测可用参数
+cpuinfo/oes_cpuinfo_fix.ko
+ge2d/oes_ge2d2.ko
+gpunode/oes_mpgpu_real.ko
+gpu/oes_faux_mali.ko
+gpu/panfrost.ko
+lib/oes_faux_mali.ko
+lib/panfrost.ko
+# 守卫试装体系：本内核改走「覆盖 vendor + modules-load.d 早期 modprobe」。
+# 守卫单元要等数据盘挂载（约 2.5 分钟）才 insmod，那时 64MB 连续内存已拿不到。
+# ★ install_callback 用「DROP 里有没有 npu/kernel/try-load.sh」判定本内核走
+#   无守卫档，删这一行会同时改变加载方式，不要动。
+npu/kernel/try-load.sh
+npu/kernel/confirm.sh
+npu/kernel/oes-npu-try.service
+npu/kernel/oes-npu-confirm.service
+npu/kernel/oes-npu-confirm.timer
+npu/kernel/zz-oes-npu-trial.conf
+oes_faux_mali.ko
+npu/oes-npu-realload.py
+npu/oes-npu-realload.service

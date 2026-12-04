@@ -1,0 +1,15 @@
+[Unit]
+Description=OES Realtime Status Panel (HTTP :9099)
+After=network-online.target oes-hwaccel.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/oes-hwaccel/panel/oes-panel-server.py
+Environment=OES_PANEL_PORT=9099
+Environment=OES_PANEL_WEB=/usr/local/oes-hwaccel/panel
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=OES A311D Wave420L HEVC hardware encoder bring-up
+# ★ 2026-11-12 修复依赖环：原配置写成 After=oes-venc-enc.service，
+#   而 oes-venc-enc 才是"使用编码器"的一方 ⇒ 编码器上电永远排在后面。
+# ★ v5.9.19：三个 .ko 与固件改为随包装到 /usr/local/oes-hwaccel/hevc（系统盘），
+#   不再 RequiresMountsFor=/vol1 —— 原配置让本服务与数据盘挂载同批启动，
+#   脚本执行时 .ko 还没出现，三个模块全被跳过 ⇒ 编码器未上电 ⇒
+#   一旦编码就 AXI 挂死整机（11-12 连续 7 次"崩机"的真正根因）。
+After=oes-vpu-dec.service systemd-modules-load.service local-fs.target
+Before=oes-venc-enc.service multi-user.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/oes-hwaccel/oes-hevc-load.sh
+# 脚本内部最多等 30s（系统盘路径通常 0~1s）
+TimeoutStartSec=120
+# 上电失败只让 HEVC 功能降级，绝不阻塞系统启动
+FailureAction=none
+
+[Install]
+WantedBy=multi-user.target

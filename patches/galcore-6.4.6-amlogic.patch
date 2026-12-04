@@ -1,0 +1,397 @@
+--- a/hal/os/linux/kernel/gc_hal_kernel_device.c
++++ b/hal/os/linux/kernel/gc_hal_kernel_device.c
+@@ -321,6 +321,8 @@
+     gctUINT32 hi_total_cycle_count[gcvCORE_3D_MAX + 1] = {0};
+     gctUINT32 hi_total_idle_cycle_count[gcvCORE_3D_MAX + 1] = {0};
+     static gctBOOL profilerEnable[gcvCORE_3D_MAX + 1] = {gcvFALSE};
++    gctINT _cli, _has_client = 0;
++    gcsDATABASE_PTR _dbp;
+ 
+ #ifdef CONFIG_DEBUG_FS
+     void* ptr = m;
+@@ -331,6 +333,40 @@
+     if (!device)
+         return -ENXIO;
+ 
++    /* v6.2.18: 没有任何用户态客户端时，硬件 profiler 计数器无效
++     * （c1278 上 powerManagement=0 + genpd，读到随机值 ⇒ 假 15~29%）。
++     * 此时直接输出 0%，不做任何 profiler 操作，避免污染计数器。 */
++    for (i = 0; i <= gcvCORE_3D_MAX && !_has_client; i++)
++    {
++        if (device->kernels[i] && device->kernels[i]->db)
++        {
++            for (_cli = 0; _cli < gcmCOUNTOF(device->kernels[i]->db->db); ++_cli)
++            {
++                for (_dbp = device->kernels[i]->db->db[_cli];
++                     _dbp != gcvNULL;
++                     _dbp = _dbp->next)
++                {
++                    _has_client = 1;
++                    break;
++                }
++                if (_has_client) break;
++            }
++        }
++    }
++    if (!_has_client)
++    {
++        for (i = 0; i <= gcvCORE_3D_MAX; i++)
++        {
++            if (device->kernels[i] && device->kernels[i]->hardware)
++            {
++                len += fs_printf(ptr + len, "core      : %d\n", i);
++                len += fs_printf(ptr + len, "load      : 0%%\n");
++                len += fs_printf(ptr + len, "\n");
++            }
++        }
++        return len;
++    }
++
+     for (i = 0; i <= gcvCORE_3D_MAX; i++)
+     {
+         if (device->kernels[i])
+@@ -435,7 +471,18 @@
+                     Hardware, state
+                     ));
+ 
+-                load[i] = (hi_total_cycle_count[i] - hi_total_idle_cycle_count[i]) * 100 / hi_total_cycle_count[i];
++                /* v6.2.18: profiler 计数器可能为 0 或倒挂，钳制到 0..100 */
++                if (hi_total_cycle_count[i] == 0 ||
++                    hi_total_idle_cycle_count[i] > hi_total_cycle_count[i])
++                {
++                    load[i] = 0;
++                }
++                else
++                {
++                    load[i] = (hi_total_cycle_count[i] - hi_total_idle_cycle_count[i]) * 100
++                              / hi_total_cycle_count[i];
++                    if (load[i] > 100) load[i] = 100;
++                }
+ 
+                 len += fs_printf(ptr, "core      : %d\n", i);
+                 len += fs_printf(ptr + len, "load      : %d%%\n",load[i]);
+--- a/hal/os/linux/kernel/gc_hal_kernel_os.c
++++ b/hal/os/linux/kernel/gc_hal_kernel_os.c
+@@ -1442,7 +1442,6 @@
+                        "%s(%d) flag = %x allocator->capability = %x",
+                         __FUNCTION__, __LINE__, Flag, allocator->capability);
+ 
+-#ifndef NO_DMA_COHERENT
+         /* Point to dma coherent allocator. */
+         if (!strcmp(allocator->name, "dma") ||
+             ((Flag & allocator->capability) == Flag && numPages == 1))
+@@ -1455,18 +1454,6 @@
+                 break;
+             }
+         }
+-#else
+-        if ((Flag & allocator->capability) == Flag)
+-        {
+-            status = gcmALLOCATOR_Alloc(allocator, mdl, numPages, Flag);
+-
+-            if (gcmIS_SUCCESS(status))
+-            {
+-                mdl->allocator = allocator;
+-                break;
+-            }
+-        }
+-#endif
+     }
+ 
+     /* Check status. */
+--- a/hal/os/linux/kernel/allocator/default/gc_hal_kernel_allocator_array.h
++++ b/hal/os/linux/kernel/allocator/default/gc_hal_kernel_allocator_array.h
+@@ -86,7 +86,7 @@
+     );
+ #endif
+ 
+-#ifndef NO_DMA_COHERENT
++#if 1 /* OES: force include dma allocator */
+ extern gceSTATUS
+ _DmaAlloctorInit(
+     IN gckOS Os,
+@@ -109,7 +109,7 @@
+     gcmkDEFINE_ALLOCATOR_DESC("dmabuf", _DmabufAlloctorInit),
+ #endif
+ 
+-#ifndef NO_DMA_COHERENT
++#if 1 /* OES: force include dma allocator */
+     gcmkDEFINE_ALLOCATOR_DESC("dma", _DmaAlloctorInit),
+ #endif
+ 
+--- a/hal/os/linux/kernel/allocator/default/gc_hal_kernel_allocator_dma.c
++++ b/hal/os/linux/kernel/allocator/default/gc_hal_kernel_allocator_dma.c
+@@ -171,7 +171,8 @@
+ 
+     mdlPriv->kvaddr
+ #if defined CONFIG_MIPS || defined CONFIG_CPU_CSKYV2 || defined CONFIG_PPC || defined CONFIG_ARM64 || !gcdENABLE_BUFFERABLE_VIDEO_MEMORY
+-        = dma_alloc_coherent(galcore_device, NumPages * PAGE_SIZE, &mdlPriv->dmaHandle, gfp);
++        = dma_alloc_attrs(galcore_device, NumPages * PAGE_SIZE, &mdlPriv->dmaHandle,
++                         gfp, DMA_ATTR_FORCE_CONTIGUOUS);
+ #else
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
+         = dma_alloc_wc(galcore_device, NumPages * PAGE_SIZE,  &mdlPriv->dmaHandle, gfp);
+@@ -325,7 +326,8 @@
+     gcsDMA_PRIV_PTR allocatorPriv = (gcsDMA_PRIV_PTR)Allocator->privateData;
+ 
+ #if defined CONFIG_MIPS || defined CONFIG_CPU_CSKYV2 || defined CONFIG_PPC || defined CONFIG_ARM64 || !gcdENABLE_BUFFERABLE_VIDEO_MEMORY
+-    dma_free_coherent(galcore_device, Mdl->numPages * PAGE_SIZE, mdlPriv->kvaddr, mdlPriv->dmaHandle);
++    dma_free_attrs(galcore_device, Mdl->numPages * PAGE_SIZE, mdlPriv->kvaddr,
++                   mdlPriv->dmaHandle, DMA_ATTR_FORCE_CONTIGUOUS);
+ #else
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0)
+     dma_free_wc(galcore_device, Mdl->numPages * PAGE_SIZE, mdlPriv->kvaddr, mdlPriv->dmaHandle);
+@@ -646,7 +648,8 @@
+     gckALLOCATOR allocator = gcvNULL;
+     gcsDMA_PRIV_PTR priv = gcvNULL;
+ 
+-    gcmkONERROR(gckALLOCATOR_Construct(Os, &DmaAllocatorOperations, &allocator));
++    status = gckALLOCATOR_Construct(Os, &DmaAllocatorOperations, &allocator);
++    if (gcmIS_ERROR(status)) goto OnError;
+ 
+     priv = kzalloc(gcmSIZEOF(gcsDMA_PRIV), GFP_KERNEL | gcdNOWARN);
+ 
+--- a/hal/os/linux/kernel/platform/amlogic/gc_hal_kernel_platform_amlogic.c
++++ b/hal/os/linux/kernel/platform/amlogic/gc_hal_kernel_platform_amlogic.c
+@@ -55,10 +55,12 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/clk.h>
++#include <linux/dma-mapping.h>
+ #include <linux/clk-provider.h>
+ #include <linux/delay.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_domain.h>
++#include <linux/reset.h>
+ 
+ #include "gc_hal_kernel_linux.h"
+ #include "gc_hal_kernel_platform.h"
+@@ -95,6 +97,15 @@
+ 
+ static gctUINT32 powerStatus = 0;
+ 
++/* Getpower_99 走 genpd 时保存设备，Downpower_99 需要它交回电源域 */
++static struct platform_device *g_npu_pdev = NULL;
++/* _GetPower 会被调用多次（probe/运行时），pm_runtime 只允许 enable 一次 */
++static int g_npu_pm_ready = 0;
++/* c1278 DT 有 resets 属性但 reset-names 为空 => 用 NULL 名取无名复位线。
++ * 只在 genpd 路径使用：genpd 只负责供电，不会自动解复位；
++ * 复位态下访问 NPU 寄存器会让总线挂死（实测整机重启）。 */
++static struct reset_control *g_npu_rst = NULL;
++
+ gceSTATUS _InitDtsRegValue(IN gcsPLATFORM *Platform)
+ {
+     int ret = 0;
+@@ -141,6 +152,27 @@
+     struct platform_device *pdev = Platform->device;
+     int irqLine = platform_get_irq_byname(pdev, "galcore");
+ 
++    /* 6.18 内核：不设 DMA mask 时 dma_alloc_coherent 直接失败
++     * （dmesg: "DMA mask not set"），导致 64MB 连续池被一路递减到 4MB。
++     * platform device 默认没有 dma_mask 指针，dma_set_mask_and_coherent 会
++     * 直接返回 -EIO，必须用 coerce 版本先建立 mask。 */
++    pdev->dev.coherent_dma_mask = DMA_BIT_MASK(40);
++    pdev->dev.dma_mask = &pdev->dev.coherent_dma_mask;
++    dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(40));
++
++    /* 6.18 dma-direct -> alloc_pages only, single alloc capped at MAX_ORDER (4MB).
++     * Requests above that decay to 4MB (tested 8/16/32/64MB all fail).
++     * Attach the device to the default CMA pool so dma_alloc_coherent()
++     * goes through cma_alloc(). DT has /reserved-memory/linux,cma. */
++#if IS_ENABLED(CONFIG_DMA_CMA)
++    {
++        extern struct cma *dma_contiguous_default_area;
++        if (!pdev->dev.cma_area && dma_contiguous_default_area) {
++            pdev->dev.cma_area = dma_contiguous_default_area;
++        }
++    }
++#endif
++
+     if (irqLine < 0) {
+         printk("get galcore irq resource error\n");
+         irqLine = platform_get_irq(pdev, 0);
+@@ -174,9 +206,13 @@
+     }
+     else
+     {
+-        printk("no memory resource 1\n");
++        /* c1278 DT 只有一个 reg（0xff100000,128KB），没有 NPU 专用 SRAM 区。
++         * 旧默认 4MB 装不下网络（verifygraph 直接失败）。
++         * 对齐系统驱动 6.4.11 实测值：contiguousSize = 64MB。
++         * （试过 128MB，连续内存分配不到会被驱动按 4MB 递减，最终只剩 4MB） */
++        printk("no memory resource 1, fallback contiguous 64MB\n");
+         Args->contiguousBase = 0;
+-        Args->contiguousSize = 0x400000;
++        Args->contiguousSize = 0x4000000;
+     }
+     return gcvSTATUS_OK;
+ }
+@@ -234,34 +270,43 @@
+     }
+ }
+ 
+-/* dynamic set clock function */
++/* dynamic set clock function
++ * 6.18/c1278 DT: clocks=<&clkc 0x10b>,<&clkc 0x108>, clock-names="core","bus"
++ * 老 DT       : "cts_vipnanoq_core_clk_composite" / "cts_vipnanoq_axi_clk_composite"
++ * 两种都试，取到哪个用哪个，互不牵连（旧实现 axi 失败就 return，core 永远拿不到）。
++ */
+ static void set_clock(struct platform_device *pdev)
+ {
+     struct clk *npu_axi_clk = NULL;
+     struct clk *npu_core_clk = NULL;
+-    npu_axi_clk = clk_get(&pdev->dev, "cts_vipnanoq_axi_clk_composite");
++
++    npu_core_clk = clk_get(&pdev->dev, "core");
++    if (IS_ERR(npu_core_clk))
++        npu_core_clk = clk_get(&pdev->dev, "cts_vipnanoq_core_clk_composite");
++
++    npu_axi_clk = clk_get(&pdev->dev, "bus");
++    if (IS_ERR(npu_axi_clk))
++        npu_axi_clk = clk_get(&pdev->dev, "cts_vipnanoq_axi_clk_composite");
++
+     if (IS_ERR(npu_axi_clk))
+-   {
++    {
+         printk("%s: get npu_axi_clk error!!!\n", __func__);
+-        return;
+     }
+     else
+     {
+         clk_prepare_enable(npu_axi_clk);
++        clk_set_rate(npu_axi_clk, nanoqFreq);
+     }
+-    clk_set_rate(npu_axi_clk, nanoqFreq);
+ 
+-    npu_core_clk = clk_get(&pdev->dev, "cts_vipnanoq_core_clk_composite");
+     if (IS_ERR(npu_core_clk))
+     {
+         printk("%s: get npu_core_clk error!!!\n", __func__);
+-        return;
+     }
+     else
+     {
+         clk_prepare_enable(npu_core_clk);
++        clk_set_rate(npu_core_clk, nanoqFreq);
+     }
+-    clk_set_rate(npu_core_clk, nanoqFreq);
+     return;
+ }
+ 
+@@ -292,27 +337,70 @@
+ }
+ void Getpower_99(struct platform_device *pdev)
+ {
+-	uint32_t readReg = 0;
+-	_RegRead(AO_RTI_GEN_PWR_SLEEP0,&readReg);
+-	readReg = (readReg & 0xfffeffff);
+-	_RegWrite(AO_RTI_GEN_PWR_SLEEP0, readReg);
+-
+-	_RegWrite(HHI_NANOQ_MEM_PD_REG0, 0x0);
+-	_RegWrite(HHI_NANOQ_MEM_PD_REG1, 0x0);
+-
+-	_RegRead(RESET_LEVEL2,&readReg);
+-	readReg = (readReg & 0xffffefff);
+-	_RegWrite(RESET_LEVEL2, readReg);
+-
+-	_RegRead(AO_RTI_GEN_PWR_ISO0,&readReg);
+-	readReg = (readReg & 0xfffeffff);
+-	_RegWrite(AO_RTI_GEN_PWR_ISO0, readReg);
+-
+-	_RegRead(RESET_LEVEL2,&readReg);
+-	readReg = (readReg | (0x1<<12));
+-	_RegWrite(RESET_LEVEL2, readReg);
++	/* c1278/6.18 DT 已提供 power-domains + resets + clocks("core","bus")：
++	 * 由 genpd/clk 框架完成上电与复位，绝不能再直接写 AO/HHI/RESET 寄存器。
++	 * 旧实现写的是静态默认地址（DT 无 reg[2..4]/"NN_CLK" 时不会被覆盖），
++	 * 在 c1278 上写到错误物理地址会把总线打死（实测 insmod 即整机重启）。
++	 */
++	int ret;
++
++	g_npu_pdev = pdev;
++
++	if (!pdev->dev.pm_domain) {
++		/* 老内核/老 DT 无 power-domain：走原硬件寄存器路径 */
++		uint32_t readReg = 0;
++		_RegRead(AO_RTI_GEN_PWR_SLEEP0, &readReg);
++		readReg = (readReg & 0xfffeffff);
++		_RegWrite(AO_RTI_GEN_PWR_SLEEP0, readReg);
++
++		_RegWrite(HHI_NANOQ_MEM_PD_REG0, 0x0);
++		_RegWrite(HHI_NANOQ_MEM_PD_REG1, 0x0);
++
++		_RegRead(RESET_LEVEL2, &readReg);
++		readReg = (readReg & 0xffffefff);
++		_RegWrite(RESET_LEVEL2, readReg);
++
++		_RegRead(AO_RTI_GEN_PWR_ISO0, &readReg);
++		readReg = (readReg & 0xfffeffff);
++		_RegWrite(AO_RTI_GEN_PWR_ISO0, readReg);
++
++		_RegRead(RESET_LEVEL2, &readReg);
++		readReg = (readReg | (0x1 << 12));
++		_RegWrite(RESET_LEVEL2, readReg);
++
++		set_clock(pdev);
++		return;
++	}
++
++	if (!g_npu_pm_ready) {
++		pm_runtime_enable(&pdev->dev);
++		ret = pm_runtime_get_sync(&pdev->dev);
++		if (ret < 0) {
++			printk("%s: pm_runtime_get_sync failed %d\n", __func__, ret);
++			pm_runtime_disable(&pdev->dev);
++			return;
++		}
++		g_npu_pm_ready = 1;
++	}
++
++	/* genpd 只管供电，不放复位：必须先 deassert，否则访问寄存器总线挂死 */
++	if (!g_npu_rst) {
++		g_npu_rst = devm_reset_control_get_optional_shared(&pdev->dev, NULL);
++		if (IS_ERR(g_npu_rst)) {
++			printk("%s: reset_control get failed %ld\n",
++			       __func__, (long)PTR_ERR(g_npu_rst));
++			g_npu_rst = NULL;
++		}
++	}
++	if (g_npu_rst) {
++		ret = reset_control_deassert(g_npu_rst);
++		printk("%s: reset deassert ret=%d\n", __func__, ret);
++	} else {
++		printk("%s: WARN no reset control, NPU may stay in reset\n", __func__);
++	}
+ 
+ 	set_clock(pdev);
++	printk("%s: npu powered via genpd (core/bus clk)\n", __func__);
+ }
+ void Getpower_a1(struct platform_device *pdev)
+ {
+@@ -347,6 +435,15 @@
+ {
+ 	unsigned int readReg=0;
+ 
++	/* 与 Getpower_99 对称：有 power-domain 的交回 genpd，不碰 AO/HHI 寄存器。
++	 * 只 put 不 disable：device 即将 remove，disable 交给内核，
++	 * 否则会触发 "Runtime PM usage count underflow"。 */
++	if (g_npu_pdev && g_npu_pdev->dev.pm_domain && g_npu_pm_ready) {
++		pm_runtime_put_sync(&g_npu_pdev->dev);
++		g_npu_pm_ready = 0;
++		return;
++	}
++
+ 	_RegRead(RESET_LEVEL2,&readReg);
+ 	readReg = (readReg & (~(0x1<<12)));
+ 	_RegWrite(RESET_LEVEL2, readReg);
+@@ -433,6 +530,10 @@
+             Getpower_88(pdev);
+             break;
+         case 3:
++            /* c1278 实测：nna_core_clk / nna_axi_clk 均工作在 667MHz
++             * （系统驱动同频）。仅在用户未显式指定频率时对齐。 */
++            if (nanoqFreq == 800000000)
++                nanoqFreq = 667000000;
+             Getpower_99(pdev);
+             break;
+         case 4:

@@ -1,0 +1,35 @@
+#!/bin/sh
+# oesnpu —— OES (Amlogic A311D) NPU 应用层启动器
+#
+# 用法:
+#   oesnpu <命令> [参数...]        # 在该环境下运行任意使用 NPU 的程序
+#   oesnpu --models                # 列出随包提供的 .nb 模型
+#   oesnpu --selftest              # 跑一次端到端推理自检
+#
+# 原理：本包把 Vivante 用户态库装在**私有目录**（不覆盖 /usr/lib 下的同名库），
+#       所以任何要调用 NPU 的进程只需带上这个 LD_LIBRARY_PATH 即可。
+#       内核侧由 galcore.ko（mmu=0 + powerManagement=0）提供 /dev/galcore。
+set -u
+
+NPU_LIB=/usr/local/oes-hwaccel/npu/lib
+STATE=/var/lib/oes-hwaccel/npu-models
+
+case "${1:-}" in
+    ""|-h|--help)
+        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+        echo
+        echo "NPU 库目录 : $NPU_LIB"
+        echo "模型目录   : $STATE"
+        echo "设备节点   : $([ -c /dev/galcore ] && echo /dev/galcore 就绪 || echo '缺失（modprobe galcore）')"
+        exit 0;;
+    --models)
+        ls -la "$STATE" 2>/dev/null; exit 0;;
+    --selftest)
+        exec /usr/local/oes-hwaccel/bin/oes-npu-verify;;
+esac
+
+[ -d "$NPU_LIB" ] || { echo "oesnpu: 缺 $NPU_LIB（重新安装本包）" >&2; exit 1; }
+
+LD_LIBRARY_PATH="$NPU_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+exec "$@"

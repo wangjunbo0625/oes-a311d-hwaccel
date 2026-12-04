@@ -1,0 +1,1171 @@
+#!/bin/bash
+# uninstall_callback — OES (Amlogic A311D) 硬件加速包 · 卸载回调（完整回滚到出厂态）
+#
+# 回滚内容：
+#   §0 统一还原（v5.9.2）：按安装时写下的 $BK/MANIFEST **逐条恢复原件**（数据盘
+#      /vol2/oes-backup），再按 created.list 删除本包新建的文件。此后各段只做运行时回滚。
+#   NPU：恢复原厂 galcore.ko（若安装时备份过）→ 还原 /etc/modprobe.d 与 modules-load.d
+#   NPU：删除私有库/模型/推理器/启动器与 ld.so.conf.d 条目
+#   GPU：oes-gpu-c.sh --uninstall（撤 service / modprobe 配置 / 自编模块，解除绑定）
+#   VPU：撤 oes-vpu-dec.service、卸载 oes_codec_io/vpu/amvdec_h265_v4l、删 /usr/local/oes-hwaccel 侧解码器
+#   SYS：删除 udev 规则与历史遗留
+# 注意：v3.5.1 起本包可能在 /boot 注入过编码器 DTB（oes-hwaccel-vpu.dtb），卸载时完整回滚。
+LOG_FILE="${OES_HWACCEL_LOG:-/tmp/trim.hwaccel-a311d.log}"
+# ★ v5.4.0：与 install_callback 同款 —— 日志镜像到 /var/log（卸载也必然重启，
+#   /tmp 是 tmpfs，重启后日志就没了）。同一文件里用 [卸载] 前缀区分。
+PERSIST_LOG=/var/log/oes-hwaccel-install.log
+log() {
+    echo -e "$(date +'%F %T')\t[卸载] $*" | tee -a "$LOG_FILE"
+    if [ -f "$PERSIST_LOG" ] && [ "$(stat -c%s "$PERSIST_LOG" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -c 1048576 "$PERSIST_LOG" > "$PERSIST_LOG.tmp" 2>/dev/null && mv -f "$PERSIST_LOG.tmp" "$PERSIST_LOG" 2>/dev/null
+    fi
+    echo -e "$(date +'%F %T')\t[卸载] $*" >> "$PERSIST_LOG" 2>/dev/null
+}
+log "uninstall_callback $*"
+
+# ★ appcenter 调回调时的 PATH 可能不含 /usr/bin（实测无法保证），而本脚本多处依赖
+#   python3 / systemctl / pgrep / find。显式补齐，避免「命令找不到」被当成「条件不成立」静默跳过。
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}
+
+# ═══════════════════════════════════════════════════════════════════════════
+# v6.2.7 卸载链路的「不可卡死」加固
+#
+# 【真机事故 2026-12-01】飞牛升级 = 备份 → 跑本脚本 → 解包 → 跑 install_callback
+#   全程同一个进程串行阻塞。本脚本第 207 行 `rmmod oes_clkfix` 在
+#   clk_prepare_lock 上永久 D 状态（vens 仍持有 mux notifier），导致：
+#     进度条永远停在 35% → app-center 任务队列被占死 → 任何应用都装不了 →
+#     且末尾的自动重启排程根本没执行到 ⇒ 设备永远停在半卸载状态，只能手动重启。
+#   三条加固：
+#     ① 脚本一开始就武装兜底重启（默认 900s），中途卡死也能自愈；
+#     ② 所有 rmmod 走 _try_rmmod：refcnt>0 跳过、5s 不返回即判定内核死锁；
+#     ③ 一旦判定死锁，立刻置 MOD_STUCK=1，后续任何 insmod/rmmod 全部跳过——
+#        因为卡住的 rmmod 已持有 module_mutex，再动模块就是全系统雪崩。
+# ═══════════════════════════════════════════════════════════════════════════
+MOD_STUCK=0
+DONE_FLAG=/run/oes-hwaccel-uninstall.done
+rm -f "$DONE_FLAG" 2>/dev/null
+
+_arm_watchdog() {
+    _w="${OES_WATCHDOG_DELAY:-900}"
+    case "$_w" in (*[!0-9]*|'') _w=900 ;; esac
+    if [ "${OES_WATCHDOG:-1}" != "1" ]; then
+        log "[WATCHDOG] 已按要求关闭（OES_WATCHDOG=0）"
+        return 0
+    fi
+    # ★ 与安装侧分开文件名：升级时两侧会先后武装，共用文件会让正在运行的 bash 读到被覆盖的内容
+    _s=/usr/local/sbin/oes-hwaccel-watchdog-uninstall.sh
+    cat > "$_s" <<'WDEOF'
+#!/bin/bash
+# 由 trim.hwaccel-a311d 卸载回调武装：链路若在 d 秒内没有写完成标记，强制重启恢复。
+d="${1:-900}"
+flag="${2:-/run/oes-hwaccel-uninstall.done}"
+logf=/var/log/oes-hwaccel-reboot.log
+echo "[$(date '+%F %T')] (uninstall watchdog) armed ${d}s" >> "$logf" 2>/dev/null
+_i=0
+while [ "$_i" -lt "$d" ]; do
+    [ -f "$flag" ] && {
+        echo "[$(date '+%F %T')] (uninstall watchdog) 链路已正常完成，退出" >> "$logf" 2>/dev/null
+        rm -f "$0" 2>/dev/null
+        exit 0
+    }
+    sleep 5
+    _i=$((_i+5))
+done
+echo "[$(date '+%F %T')] (uninstall watchdog) TIMEOUT ${d}s -> 强制重启（链路卡死）" >> "$logf" 2>/dev/null
+sync
+systemctl reboot 2>/dev/null || /sbin/reboot 2>/dev/null
+WDEOF
+    chmod 755 "$_s" 2>/dev/null || true
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$_s" "$_w" "$DONE_FLAG" >/dev/null 2>&1 &
+    else
+        nohup "$_s" "$_w" "$DONE_FLAG" >/dev/null 2>&1 &
+    fi
+    log "[WATCHDOG] ★ 兜底重启已武装：${_w}s 内未完成将自动重启（关闭：OES_WATCHDOG=0）"
+}
+
+# 有限等待的 rmmod：返回 0=已卸载或无需卸载，1=失败/跳过/判定死锁
+# 可注入的模块表与 rmmod（默认走真机；自测时用 OES_MODULES_FILE / OES_RMMOD_CMD 替换）
+_try_rmmod() {
+    _tm="$1"
+    # ★★★ v6.2.8：默认**不执行任何 rmmod** ★★★
+    # 2026-12-01 16:07 真机实测（严格按应用中心升级编排）：旧版卸载在这个函数里逐个
+    # rmmod，oes_fclk_on 卡在 Unloading 永久不返回，还连带把飞牛原厂的 mali_kbase
+    # 一起拖住（module_mutex 被占）⇒ 后续安装侧直接 ABORT，智能断电重启。
+    # 关键认知：卸载流程**末尾一定会重启**，重启后内核模块自然清空，
+    # 所以 rmmod 对卸载毫无必要，只带来死锁风险（今天已确认是概率性的：
+    # 15:57 那次侥幸成功，16:07 这次就卡死了）。
+    # 保留函数体与全部调用点：日志仍可追溯，排查时用 OES_ALLOW_RMMOD=1 临时放开。
+    if [ "${OES_ALLOW_RMMOD:-0}" != "1" ]; then
+        _mf="${OES_MODULES_FILE:-/proc/modules}"
+        grep -q "^${_tm} " "$_mf" 2>/dev/null || return 0
+        log "[MOD] ${_tm} 保留至重启（本版卸载不再 rmmod：rmmod 会与驱动链死锁，重启自然清空）"
+        return 1
+    fi
+    [ "${MOD_STUCK:-0}" = "1" ] && return 1
+    _mf="${OES_MODULES_FILE:-/proc/modules}"
+    grep -q "^${_tm} " "$_mf" 2>/dev/null || return 0
+    _trc=$(awk -v m="$_tm" '$1==m{print $3}' "$_mf" 2>/dev/null)
+    case "${_trc:-}" in
+        ''|-*|[!0-9]*) _trc=0 ;;
+    esac
+    if [ "$_trc" -gt 0 ] 2>/dev/null; then
+        log "[MOD] 跳过 rmmod ${_tm}（仍被引用 ${_trc} 次，留给重启处理）"
+        return 1
+    fi
+    ( ${OES_RMMOD_CMD:-rmmod} "$_tm" ) >/dev/null 2>&1 &
+    _tp=$!
+    _ti=0
+    while kill -0 "$_tp" 2>/dev/null; do
+        _ti=$((_ti+1))
+        if [ "$_ti" -ge 50 ]; then
+            MOD_STUCK=1
+            log "[MOD!] rmmod ${_tm} 超过 5s 未返回 ⇒ 判定内核态死锁"
+            log "[MOD!] ★ 已停止后续全部模块操作（避免 module_mutex 雪崩），改由重启清理"
+            return 1
+        fi
+        sleep 0.1
+    done
+    wait "$_tp" 2>/dev/null
+    _trc2=$?
+    if [ "$_trc2" -ne 0 ]; then
+        log "[MOD] rmmod ${_tm} 返回 ${_trc2}（未卸掉，留给重启处理）"
+        return 1
+    fi
+    log "[MOD] 已卸载 ${_tm}"
+    return 0
+}
+
+_arm_watchdog
+
+KVER=$(uname -r)
+BASE=/usr/local/oes-hwaccel
+NPU_LIB="$BASE/npu/lib"
+NPU_BIN="$BASE/npu/bin"
+KOLIB="$BASE/lib"
+BIN="$BASE/bin"
+STATE=/var/lib/oes-hwaccel
+SYSBIN=/usr/local/bin
+
+# 备份区（v5.9.2）：安装时写在数据盘 /vol2/oes-backup（次选 /vol1/oes-backup），
+# 旧版写在根分区 $BASE/backup。这里按"哪个存在用哪个"定位，优先带 MANIFEST 的。
+BK=""
+for _c in /vol2/oes-backup /vol1/oes-backup "$BASE/backup"; do
+    [ -d "$_c" ] || continue
+    if [ -f "$_c/MANIFEST" ] || [ -n "$(ls -A "$_c" 2>/dev/null)" ]; then BK="$_c"; break; fi
+done
+[ -n "$BK" ] || BK="$BASE/backup"
+MAN="$BK/MANIFEST"
+CREATED="$BK/created.list"
+# PG core dump 落点跟随备份盘（与安装时同一推导：/vol2/oes-backup→/vol2/cores 等）
+CORE_ROOT="${BK%/oes-backup}/cores"
+
+# =============================================================== 前端还原（v6.2.7 前移）
+# 【2026-12-01 真机缺陷】原实现放在「面板卸载」之前，但它依赖 $BASE/panel/oes-www-patch.py，
+#   而升级链路上 appcenter 会先把应用目录半清理、本脚本后面也会 rm -rf $BASE/panel，
+#   一旦判定文件不在就**静默跳过**（只 echo 到 appcenter 日志、不进持久日志），
+#   结果：应用卸载成功、首页半环与 VPU 页签还在 ⇒ 用户原话「压根没滚回飞牛原始状态」。
+# 现在改为：
+#   ① 位置前移到所有删除动作之前（$BASE 与 panel 一定还在）；
+#   ② 脚本路径多候选；python3 路径显式解析；
+#   ③ 结果一律 log() 落 /var/log/oes-hwaccel-install.log，下次能查证据；
+#   ④ restore 失败/脚本缺失 ⇒ 兜底用安装时存的原厂快照覆盖恢复源 + 写脏 index.html，
+#      绝不"静默放弃"。
+_www_restore() {
+    # ---------------------------------------------------------------- v6.2.10 升级豁免
+    # 飞牛「升级」= 备份 → 跑**已装版本**的 uninstall_callback → 解包 → 跑新包 install_callback。
+    # 旧逻辑在这里无条件 restore，而 restore 必然写脏 /usr/trim/www/index.html ⇒
+    # trim_nginx 打印 "nginx will stop serve because some file has been modified" 后自毁，
+    # 5s 重启 + 重建 worker，实测全站 HTTP 断 8~17 秒。此刻应用中心正在轮询升级进度，
+    # 于是抓到 fetch 失败 ⇒ 弹「无法更新 / Failed to fetch」（升级其实没失败）。
+    #
+    # 判据：appcenter 在跑卸载回调**之前**就建好了本次升级的回滚目录
+    #   <卷>/@appcenter/.appstore-upgrade-rollback-trim.hwaccel-a311d-<reqid>
+    # 用户主动卸载（真卸载）时没有这个目录。
+    _upg=0
+    for _rb in /vol*/@appcenter/.appstore-upgrade-rollback-trim.hwaccel-a311d-*; do
+        if [ -d "$_rb" ]; then _upg=1; break; fi
+    done
+    if [ "$_upg" = "1" ]; then
+        log "[WWW] 升级链路（有本次升级回滚目录）：跳过线上前端还原，保持现状，避免打断应用中心"
+        return 0
+    fi
+
+    _wp=""
+    for _c in "$BASE/panel/oes-www-patch.py" \
+              "/vol1/oes-hwaccel-data/stage-app/panel/oes-www-patch.py" \
+              "/vol1/1000/OES/panel/oes-www-patch.py"; do
+        if [ -f "$_c" ]; then _wp="$_c"; break; fi
+    done
+    _py="$(command -v python3 2>/dev/null)"
+    [ -n "$_py" ] || for _c in /usr/bin/python3 /usr/local/bin/python3; do
+        [ -x "$_c" ] && { _py="$_c"; break; }
+    done
+    _guard=0
+    pgrep -f 'sysrestore_service' >/dev/null 2>&1 && _guard=1
+    log "[WWW] 前端还原开始：脚本=${_wp:-未找到} python=${_py:-未找到} 整站还原守护=${_guard}"
+
+    if [ -z "$_guard" ] || [ "$_guard" = "0" ]; then
+        log "[WWW] !! 整站还原守护（sysrestore_service）未运行 —— 直接改线上会被守护回滚，故只做恢复源替换"
+    fi
+
+    if [ -n "$_wp" ] && [ -n "$_py" ] && [ "$_guard" = "1" ]; then
+        "$_py" "$_wp" restore
+        _wrc=$?
+        if [ "$_wrc" = "0" ]; then
+            log "[WWW] ✅ 前端已还原为飞牛原厂外观（oes-www-patch.py restore rc=0）"
+            return 0
+        fi
+        log "[WWW] !! restore 返回 rc=$_wrc，转入兜底快照还原"
+    fi
+
+    # ---- 兜底：用安装时保存的原厂快照直接覆盖恢复源，再写脏触发整站还原 ----
+    _snap=""
+    for _c in /vol1/1000/OES/backup-www/www-orig.zip /vol2/1000/OES/backup-www/www-orig.zip; do
+        if [ -f "$_c" ]; then _snap="$_c"; break; fi
+    done
+    if [ -z "$_snap" ]; then
+        log "[WWW] !! 无原厂快照（www-orig.zip），前端无法还原；线上保持现状"
+        return 1
+    fi
+    # 快照必须是干净的原厂包：有 -oesNN 条目说明快照本身是注入态，用了只会固化注入
+    if [ -n "$_py" ] && ! "$_py" - "$_snap" <<'PYCHK'
+import sys, re, zipfile
+try:
+    n = zipfile.ZipFile(sys.argv[1]).namelist()
+except Exception:
+    sys.exit(1)
+sys.exit(1 if any(re.search(r'-oes\d+', x) for x in n) else 0)
+PYCHK
+    then
+        log "[WWW] !! 快照 ${_snap} 不可读或本身是注入态，放弃兜底（线上保持现状）"
+        return 1
+    fi
+    _rst=/usr/trim/share/.restore/www.zip
+    _cpok=0
+    # 逐条判返回码，不写成一条 && 链：chown/chmod 在个别挂载点上会失败，
+    # 但那不该阻断「换恢复源」这件正事（写入成功就已足够）。
+    if cp -f "$_snap" "${_rst}.oesnew" 2>/dev/null; then
+        chmod 0644 "${_rst}.oesnew" 2>/dev/null || true
+        chown root:root "${_rst}.oesnew" 2>/dev/null || true
+        mv -f "${_rst}.oesnew" "$_rst" 2>/dev/null && _cpok=1
+    fi
+    if [ "$_cpok" = "1" ]; then
+        log "[WWW] 恢复源已换回原厂 zip（兜底）：$_snap → $_rst"
+    else
+        rm -f "${_rst}.oesnew" 2>/dev/null
+        log "[WWW] !! 兜底写恢复源失败（$_rst 只读或空间不足），线上保持现状"
+        return 1
+    fi
+    if [ "$_guard" != "1" ]; then
+        log "[WWW] 守护未运行：恢复源已是原厂包，下次整站还原即生效；本次不动线上文件"
+        return 0
+    fi
+    printf ' ' >> /usr/trim/www/index.html 2>/dev/null || log "[WWW] !! 写脏 index.html 失败"
+    _i=0
+    while [ "$_i" -lt 30 ]; do
+        _left=$(ls /usr/trim/www/assets 2>/dev/null | grep -cE -- '-oes[0-9]+' || true)
+        if [ "${_left:-0}" = "0" ] && [ "$(find /usr/trim/www -type f 2>/dev/null | wc -l)" -ge 1400 ]; then
+            log "[WWW] ✅ 兜底还原完成：线上 0 个带后缀文件"
+            return 0
+        fi
+        sleep 3
+        _i=$((_i+1))
+    done
+    log "[WWW] !! 兜底还原超时：仍有 ${_left:-?} 个带后缀文件（重启后守护会再还原一次）"
+    return 1
+}
+
+_www_restore
+_WWW_RC=$?
+
+# =============================================================== 0. 统一还原（v5.9.2）
+# 安装时把**每一份会被改/换的原件**登记进 $BK/MANIFEST；卸载的第一件事就是照单恢复，
+# 再按 created.list 删除本包新建的文件。后面各子系统段落只负责"运行时回滚"
+# （停服务、卸模块、重启让原厂 DTB 生效），不再各自判断文件该怎么还原。
+#
+# 为什么必须"照单恢复"而不是"现场判断"：旧版八处回滚各写各的，
+# 有的比对 md5、有的判断文件是否存在、有的只改一行；一旦中途某次安装把备份覆盖成
+# 改后产物（真实事故：sitecustomize.py 连存三份 .oesbak，原件丢失），
+# 卸载时就再也回不到出厂态。现在只有一条真理：MANIFEST + md5。
+_rs_total=0; _rs_ok=0; _rs_miss=0; _rs_bad=0
+if [ -f "$MAN" ]; then
+    log "[还原] ---- 按安装时备份恢复原件（$MAN）----"
+    while IFS='|' read -r _t _src _name _md _sz _desc; do
+        [ "$_t" = "file" ] || continue
+        [ -n "$_src" ] && [ -n "$_name" ] || continue
+        _rs_total=$((_rs_total+1))
+        if [ ! -f "$BK/$_name" ]; then
+            log "[还原-] ${_desc:-$_name}：备份文件缺失，跳过（$_src 保持现状）"
+            _rs_miss=$((_rs_miss+1)); continue
+        fi
+        _got=$(md5sum "$BK/$_name" | cut -d' ' -f1)
+        [ "$_got" = "$_md" ] || log "[还原!] ${_desc:-$_name}：备份 md5 与登记不符（$_got ≠ $_md），仍按备份恢复"
+        mkdir -p "$(dirname "$_src")" 2>/dev/null
+        # ★ 原子替换：先写临时文件再 mv。直写运行中的二进制/库会拿到 ETXTBSY，
+        #   或让已在运行的进程读到撕裂的页（本项目实测过 SEGV）。
+        _tmp="${_src}.oesrestore.$$"
+        if cp -a "$BK/$_name" "$_tmp" 2>/dev/null && mv -f "$_tmp" "$_src" 2>/dev/null; then
+            log "[还原+] ${_desc:-$_name}：$_src 已恢复（${_sz:-?} 字节）"
+            _rs_ok=$((_rs_ok+1))
+        else
+            rm -f "$_tmp" 2>/dev/null
+            log "[还原x] ${_desc:-$_name}：恢复失败（$_src），原件仍在 $BK/$_name"
+            _rs_bad=$((_rs_bad+1))
+        fi
+    done < "$MAN"
+    log "[还原] 汇总：登记 $_rs_total 项 → 恢复 $_rs_ok，缺备份 $_rs_miss，失败 $_rs_bad"
+else
+    log "[还原][注意] 未找到 $MAN：可能不是本包安装的（或备份区被清），跳过文件级还原"
+fi
+
+# 删除"本包新建"的文件。只删文件/软链；目录只在**空**时删，绝不 rm -rf。
+# /usr/local/oes-hwaccel 前缀由末尾统一清理，这里跳过以免抢跑。
+if [ -f "$CREATED" ]; then
+    _cd_n=0
+    while IFS= read -r _p; do
+        [ -n "$_p" ] || continue
+        case "$_p" in /usr/local/oes-hwaccel/*) continue ;; esac
+        if [ -L "$_p" ] || [ -f "$_p" ]; then
+            rm -f "$_p" 2>/dev/null && _cd_n=$((_cd_n+1))
+        elif [ -d "$_p" ]; then
+            rmdir "$_p" 2>/dev/null && _cd_n=$((_cd_n+1))
+        fi
+    done < "$CREATED"
+    log "[还原] 已删除本包新建文件 $_cd_n 项（created.list）"
+fi
+
+# ------------------------------------------------- 0b. 还原后可执行位兜底（v5.9.10）
+# ★ 真实事故：/usr/trim/bin/mediasrv 在**备份之前**就已是 000 权限（旧包 payload 权限
+#   处理留下的坑），MANIFEST 忠实地把它还原回 000 → mediasrv.service status=203/EXEC
+#   无限 auto-restart，飞牛影视转码彻底不可用。
+#   MANIFEST 保证的是「内容正确」，保证不了「权限可用」。这里对还原后的关键可执行文件
+#   做一次兜底：只要不可执行就补 0755（**不改内容**，md5 不受影响）。
+_fix_bin() {
+    [ -f "$1" ] || return 0
+    [ -x "$1" ] && return 0
+    chmod 0755 "$1" 2>/dev/null && log "[权限+] 还原后可执行位已恢复：$1"
+}
+for _rb in /usr/trim/bin/mediasrv /usr/trim/bin/trim_media /usr/trim/bin/trim_filemedia; do
+    _fix_bin "$_rb"
+done
+# 还原完若服务仍是失败态（203/EXEC 会一直重试），这里主动拉一次，别等下次开机。
+if [ -x /usr/trim/bin/mediasrv ] && ! systemctl is-active --quiet mediasrv 2>/dev/null; then
+    systemctl restart mediasrv 2>/dev/null && log "[权限] mediasrv 已重新拉起（卸载前保持可用）"
+fi
+
+# ------------------------------------------------- mediasrv OpenCL 包装回滚（v5.9.10）
+# 把 mediasrv 的 ExecStart 恢复成直接启动（去掉 oes-mediasrv-run 包装）。
+# 包装器文件本身由 created.list 删除；mediasrv.conf 由 MANIFEST 还原。
+MSD=/etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf
+if [ -f "$MSD" ] && grep -q "oes-mediasrv-run" "$MSD"; then
+    if [ -f "$MSD.pre5910" ]; then
+        cp -a "$MSD.pre5910" "$MSD" && log "[MEDIASRV-OCL] drop-in 已还原（$MSD.pre5910）"
+    else
+        # 没有改造前备份：直接删掉包装器那三行（ExecStart= / ExecStart=...run / 注释行）
+        sed -i '/oes-mediasrv-run/d; /^ExecStart=$/d; /mediasrv 跑在自带 OpenCL/d' "$MSD"
+        log "[MEDIASRV-OCL] drop-in 已就地清理包装器行"
+    fi
+    systemctl daemon-reload 2>/dev/null
+    systemctl restart mediasrv 2>/dev/null
+    log "[MEDIASRV-OCL] mediasrv 已重启回原生启动方式（$(systemctl is-active mediasrv 2>/dev/null)）"
+fi
+rm -f /usr/local/bin/oes-mediasrv-run 2>/dev/null
+
+# ---- v5.9.10：回滚 GPU 定频服务 ----
+# 必须先 stop/disable 再删 unit，否则 systemd 会残留 failed 状态；
+# 然后把 devfreq 的 min_freq 放回该节点支持的最低档（125MHz），恢复原厂行为。
+if [ -f /etc/systemd/system/oes-gpufreq.service ]; then
+    systemctl stop oes-gpufreq.service >/dev/null 2>&1
+    systemctl disable oes-gpufreq.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/oes-gpufreq.service
+    systemctl daemon-reload 2>/dev/null
+    log "[GPUFREQ] 定频服务已移除"
+fi
+rm -f /usr/local/bin/oes-gpu-freq.sh
+for _d in /sys/class/devfreq/*.gpu; do
+    [ -d "$_d" ] || continue
+    _lo=$(echo $(cat "$_d/available_frequencies" 2>/dev/null) | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n | head -1)
+    [ -n "$_lo" ] && echo "$_lo" > "$_d/min_freq" 2>/dev/null
+done
+log "[GPUFREQ] devfreq min_freq 已放回最低档"
+
+
+# ---------------------------------------------------------------- GPU 回滚
+if [ -x "$BIN/oes-gpu-c.sh" ]; then
+    log "[GPU] 执行 oes-gpu-c.sh --uninstall"
+    # ★ v5.4.0：不写 `cmd && log .. || log ..` —— log() 的返回码会污染 &&/|| 链，
+    #   可能把「回滚成功」误报成「未完全成功」（或反之）。分离判断，只看真实退出码。
+    "$BIN/oes-gpu-c.sh" --uninstall >> "$LOG_FILE" 2>&1
+    _grc=$?
+    if [ "$_grc" = "0" ]; then
+        log "[GPU] 已回滚"
+    else
+        log "[GPU][警告] 回滚未完全成功（退出码=$_grc）"
+    fi
+fi
+# GPU 计算工具（v5.0.0）：连源码一起清
+rm -f "$BASE/gpu/oes-gpu-compute" "$BASE/gpu/oes_gpu_compute.c" "$BASE/gpu/oes_lut3d_q16.bin" 2>/dev/null
+rmdir "$BASE/gpu" 2>/dev/null
+rm -f "$SYSBIN/oes-gpu-compute" 2>/dev/null
+
+# ---------------------------------------------------------------- VPU 回滚
+# VPU 回滚（v3.2.0 厂商栈：撤 service + 卸载解码模块；厂商模块 fnOS 开机会自己重新加载）
+systemctl disable --now oes-vpu-dec.service 2>/dev/null
+rm -f /etc/systemd/system/oes-vpu-dec.service 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+_try_rmmod oes_vdec_bridge3
+_try_rmmod oes_vdec_bridge2
+_try_rmmod oes_vdec_bridge
+_try_rmmod amvdec_h265_v4l
+_try_rmmod vpu
+_try_rmmod oes_codec_io
+rm -f "$BASE/vpu-load.sh" "$BASE/vp_aml5" "$BASE/oes_codec_io.ko" "$BASE/oes_vdec_bridge.ko" \
+      "$BASE/oes_vdec_bridge3.ko" \
+      /etc/modprobe.d/zz-oes-vpu.conf /etc/modules-load.d/oes-vpu.conf \
+      /etc/udev/rules.d/91-oes-vpu.rules /etc/systemd/system/oes-vpu.service 2>/dev/null
+log "[VPU] 已回滚（service 已撤、解码栈已卸载）"
+
+# v3.9.1 VC-1 canvas LUT 修复回滚
+systemctl disable --now oes-cavfix.service 2>/dev/null
+rm -f /etc/systemd/system/oes-cavfix.service 2>/dev/null
+_try_rmmod oes_vc1_cavfix
+rm -f "$BASE/oes-cavfix-load.sh" 2>/dev/null
+rm -rf "$BASE/cavfix" 2>/dev/null
+log "[CAVFIX] 已回滚（VC-1 canvas LUT 修复模块已卸载）"
+
+# v4.1.0 vdec 时钟修复回滚（问题①：切清晰度整机卡死）
+# ★ v6.2.7 真机事故修正：这里**绝不 rmmod oes_clkfix**。
+#   该模块注册了 4 条 vdec mux 的 clock notifier，exit 回调要走 clk_prepare_lock；
+#   而编码链（oes_venc_m2m）此时仍持有同样的时钟锁，2026-12-01 实测 rmmod 永久卡在
+#   clk_prepare_lock（D 状态，SIGKILL 无效），直接把整个升级链路堵死。
+#   处理方式改为：只删文件、不卸模块。理由——
+#     · 模块本身不占设备节点，留着不影响任何功能（只是时钟策略仍是修好的那份）；
+#     · 安装回调读到 `模块已在线` 会直接跳过 insmod，不会冲突；
+#     · 本脚本末尾必然重启，重启后文件已删，模块自然不再加载。
+if grep -q '^oes_clkfix ' /proc/modules; then
+    log "[CLKFIX] 模块仍在内存（按设计不 rmmod，避免 clk 锁死锁）；删文件后由重启自然卸载"
+fi
+rm -f "$BASE/clkfix/oes_clkfix.ko" "$BASE/clkfix/oes_clkfix.c" 2>/dev/null
+rmdir "$BASE/clkfix" 2>/dev/null
+log "[CLKFIX] 已回滚（vdec/hevc mux 时钟策略恢复内核默认）"
+
+# v3.9.1 mediasrv 解码契约修复层 + CMA 守护回滚
+systemctl disable --now oes-cma-guard.timer 2>/dev/null
+rm -f /etc/systemd/system/oes-cma-guard.timer /etc/systemd/system/oes-cma-guard.service 2>/dev/null
+# ★ v5.4.0：连历史残留的 drop-in 备份一起清（旧版 install_callback 会留 .pre391/.pre482，
+#   只删 oes-vdec-fix.conf 会让 mediasrv.service.d/ 目录永远删不掉）
+rm -f /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf \
+      /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf.* 2>/dev/null
+rmdir /etc/systemd/system/mediasrv.service.d 2>/dev/null
+rm -f "$KOLIB/oes_vdec_fix.so" "$KOLIB/oes_avfix.so" "$KOLIB/oes_hdr_fix.so" "$KOLIB/oes_swdec_fallback.so" "$KOLIB/oes_cachecopy.so" 2>/dev/null
+rm -f "$BASE/cma-guard.sh" 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+systemctl restart mediasrv 2>/dev/null || true
+log "[MEDIAFIX] 已回滚（LD_PRELOAD 修复层 / mediasrv drop-in / CMA 守护）"
+
+# v5.9.1 PostgreSQL core dump drop-in 回滚
+#   有 .oes-bak 就还原原配置，没有就删掉；目录 $CORE_ROOT 故意保留
+#   （可能存着用户想留的 core，且空目录无害）。
+for _pgc in /etc/systemd/system/postgresql@*.service.d/oes-core.conf; do
+    [ -e "$_pgc" ] || continue
+    # 新方案：原件已在 §0 按 MANIFEST 还原 —— 绝不能在这里再删一次
+    if grep -qs "|${_pgc}|" "$MAN" 2>/dev/null; then
+        log "[PGCORE] 原 drop-in 已由备份区还原，保留: $_pgc"
+        continue
+    fi
+    # 旧方案兜底：/etc 旁的 .oes-bak
+    if [ -f "${_pgc}.oes-bak" ]; then
+        mv -f "${_pgc}.oes-bak" "$_pgc"
+        log "[PGCORE] 已还原原 drop-in: $_pgc"
+    else
+        rm -f "$_pgc"
+        log "[PGCORE] 已删除 drop-in: $_pgc"
+    fi
+done
+rm -f /etc/systemd/system/postgresql@*.service.d/oes-core.conf.* 2>/dev/null
+rmdir /etc/systemd/system/postgresql@*.service.d 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+log "[PGCORE] PG core dump 落盘配置已回滚（$CORE_ROOT 目录保留）"
+
+# v5.4.0 加速设备显示名补丁回滚（mediasrv 二进制 0x19AAB8 的 19 字节等长替换）
+#   ★ 必须先停 mediasrv：运行中的可执行文件写不进去（Text file busy）。
+#   仅在备份存在且当前文件与备份**不同**时才还原（避免无谓重启）。
+MSBIN=/usr/trim/bin/mediasrv
+if [ -f "$BK/mediasrv.1.2.0701.orig" ] && [ -f "$MSBIN" ]; then
+    if cmp -s "$BK/mediasrv.1.2.0701.orig" "$MSBIN"; then
+        log "[MEDIASRV-NAME] 未打过补丁（与备份一致），无需还原"
+    else
+        systemctl stop mediasrv 2>/dev/null; sleep 1
+        if cp -a "$BK/mediasrv.1.2.0701.orig" "$MSBIN" 2>/dev/null; then
+            log "[MEDIASRV-NAME] ✅ 已还原 mediasrv 原始显示名（Mem2Mem Video Codec）"
+        else
+            log "[MEDIASRV-NAME][警告] 还原失败；原文件仍在 $BK/mediasrv.1.2.0701.orig"
+        fi
+        systemctl start mediasrv 2>/dev/null
+    fi
+else
+    log "[MEDIASRV-NAME] 无备份或 mediasrv 不存在，跳过（设备可能已回滚过）"
+fi
+
+# v4.9.3 PostgreSQL 守护 + 飞牛自检工具回滚
+#   ★ 只移除我们自己的 timer/脚本；**不动** PostgreSQL 的配置、数据与服务状态
+systemctl disable --now oes-dbguard.timer 2>/dev/null
+rm -f /etc/systemd/system/oes-dbguard.timer /etc/systemd/system/oes-dbguard.service 2>/dev/null
+rm -f "$BASE/dbguard.sh" "$BASE/oes-fnos-hwaccel.sh" 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+log "[DBGUARD/FNOS] 已回滚（PostgreSQL 本身不受影响，仍在 systemd 管理下）"
+
+# ---------------------------------------------------------------- 风扇策略回滚
+# v4.8.1：交回厂商 pwm-fancontrol 接管，并把 trip 写回本机原值。
+# ★★ v5.4.0 修正（卸载实测暴露）：
+#   旧写法以「oes-fan.sh --uninstall 的退出码」判定成败，但该函数末尾调用 show_status，
+#   而 show_status 的返回码语义是「OES 策略是否就位」（要求 policy=step_wise 且厂商守护
+#   **未**运行）—— 卸载后恰恰是「厂商接管、OES 策略已撤」⇒ 必然 rc=1。
+#   结果：每次卸载都误报 `[FAN][注意] oes-fan --uninstall 返回非 0`，而设备上风扇其实
+#   已完好交还（unit 为真实文件 + enabled + active）。退出码判据从根上是错的。
+#   ⇒ 改为**结果核验**：厂商 unit 必须是「真实常规文件（非 /dev/null 屏蔽软链）+ enabled + active」。
+#   ⇒ 无论何种原因不满足，一律执行兜底 unmask/enable/start —— ⛔ 绝不允许把厂商风扇守护
+#      留在「被屏蔽 / 未启用」状态（冷却失效会导致硬件不可逆损坏）。
+#   ⇒ 备份 $VBAK 只在**确认还原成功后**才删；兜底失败则保留，供下次重试。
+#      （oes-fan.sh 侧也已同步补 `return 0`，此处不依赖其退出码，双保险。）
+VUNIT=/etc/systemd/system/pwm-fancontrol.service
+VBAK="${VUNIT}.oes-orig"
+VSSVC=pwm-fancontrol.service
+_frc=-1
+if [ -x /usr/local/sbin/oes-fan.sh ]; then
+    OES_FAN_SKIP_SELFTEST=1 sh /usr/local/sbin/oes-fan.sh --uninstall >/dev/null 2>&1
+    _frc=$?
+    systemctl daemon-reload 2>/dev/null
+else
+    log "[FAN] 未发现 oes-fan.sh（设备可能未装过风扇策略或已回滚），仍执行结果核验"
+fi
+
+_fbad=""
+[ -f "$VUNIT" ] || _fbad="$_fbad unit缺失"
+[ -L "$VUNIT" ] && _fbad="$_fbad unit是屏蔽软链"
+systemctl is-enabled "$VSSVC" >/dev/null 2>&1 || _fbad="$_fbad 未enable"
+systemctl is-active  "$VSSVC" >/dev/null 2>&1 || _fbad="$_fbad 未active"
+
+if [ -z "$_fbad" ]; then
+    log "[FAN] 已还原（厂商 pwm-fancontrol 重新接管：enabled+active，trip 原值已写回）"
+    [ "$_frc" != "0" ] && [ "$_frc" != "-1" ] && \
+        log "[FAN] （oes-fan.sh 退出码=$_frc 系 show_status 语义所致，此处以结果为准，已判定为正常）"
+    rm -f "$VBAK" 2>/dev/null          # 还原已确认 ⇒ 备份功成身退
+else
+    log "[FAN][注意] 还原不完整（${_fbad# }）⇒ 执行兜底恢复"
+    if [ -f "$VBAK" ]; then
+        rm -f "$VUNIT" 2>/dev/null
+        cp -f "$VBAK" "$VUNIT" 2>/dev/null && log "[FAN] 已从备份强制恢复 $VUNIT"
+    fi
+    systemctl unmask "$VSSVC"  >/dev/null 2>&1
+    systemctl enable "$VSSVC"  >/dev/null 2>&1
+    systemctl daemon-reload    >/dev/null 2>&1
+    systemctl start  "$VSSVC"  >/dev/null 2>&1
+    sleep 1
+    if [ -f "$VUNIT" ] && [ ! -L "$VUNIT" ] && systemctl is-active --quiet "$VSSVC" 2>/dev/null; then
+        log "[FAN] ✅ 兜底成功：厂商风扇守护已恢复（is-active=$(systemctl is-active "$VSSVC" 2>/dev/null)）"
+        rm -f "$VBAK" 2>/dev/null
+    else
+        log "[FAN] ⛔️ 兜底后仍未恢复！请手动检查 $VUNIT 与 $VSSVC"
+        log "[FAN] ⛔️ ★ 风扇可能不转，存在过热风险；备份已保留在 $VBAK 以便重试"
+    fi
+fi
+
+# 本公司侧的风扇单元/脚本/状态目录（与厂商 pwm-fancontrol 无关，仅为 OES 自己的策略层）
+systemctl disable --now oes-fan.service 2>/dev/null
+rm -f /etc/systemd/system/oes-fan.service /usr/local/sbin/oes-fan.sh /usr/local/bin/oes-fan 2>/dev/null
+rm -f "$BASE/oes-fan.sh" 2>/dev/null
+rm -rf /var/lib/oes-fan 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+
+# VPU 硬编栈回滚（v3.8.0：oes_venc_m2m + oes-vencd）
+# ⚠️ 必须先停守护进程再 rmmod：守护进程持有 /dev/amvenc_avc 会话，
+#    模块在用计数为 1，先 rmmod 会失败；且会话关闭会触发厂商 release 缺陷，
+#    卸载场景下进程即将消失，Oops 窗口可接受（设备重启后回到原厂状态）。
+systemctl disable --now oes-venc-enc.service 2>/dev/null
+rm -f /etc/systemd/system/oes-venc-enc.service 2>/dev/null
+rm -rf /etc/systemd/system/oes-venc-enc.service.d 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+pkill -x oes-vencd 2>/dev/null
+sleep 1
+_try_rmmod oes_venc_m2m
+rm -f "$BASE/oes_venc_m2m.ko" "$BASE/oes-vencd" "$BASE/oes-venc-m2m.sh" 2>/dev/null
+log "[VENC] 已回滚（硬编 service 已撤、模块与守护进程已卸载）"
+
+# HEVC 上电栈回滚（v5.9.19：oes-hevc-power / 父时钟 / 电源域 / 拷贝通道）
+# ★★★ v6.2.8 关键修复：**绝不 rmmod 这三个上电模块** ★★★
+#   2026-12-01 15:25 真机 E2E（严格照 appcenter 升级编排：备份→卸载→解包→安装，全程不重启）
+#   实测死锁：本段原本 `systemctl disable --now` 停服务触发 rmmod，模块 exit 关掉
+#   fclk_div3/4/5/7，dmesg 明确记录「[oes-wave2] unloaded (电源位保持，重启自动恢复)」；
+#   紧接着安装侧 insmod 同一模块 ⇒ queued_spin_lock_slowpath 死锁
+#   （__arm64_sys_finit_module 卡在 _raw_spin_lock），insmod 永久 R 状态、RCU stall、
+#   安装永远停在 HEVC 段。与 oes_clkfix 那次同属内核死锁，只是发生在安装阶段而非卸载阶段，
+#   所以「卸载 110 秒不卡」并不能证明升级可用。
+#   改法：只摘服务、只删文件、绝不 rmmod。模块与时钟保持到重启，重启时内核自然清空；
+#   安装侧检测到模块仍在位会跳过重新上电（见 install_callback §4.6.9 前置判断）。
+systemctl disable oes-hevc-power.service 2>/dev/null
+rm -f /etc/systemd/system/oes-hevc-power.service 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+_HEVC_KEPT=""
+for _m in oes_vcopy2 oes_wave_on2 oes_fclk_on; do
+    grep -q "^${_m} " /proc/modules 2>/dev/null && _HEVC_KEPT="$_HEVC_KEPT $_m"
+done
+if [ -n "$_HEVC_KEPT" ]; then
+    log "[HEVC] 上电模块保留不卸（${_HEVC_KEPT# }）：rmmod 后重新 insmod 会内核死锁（12-01 实测），交给重启清理"
+fi
+rm -rf "$BASE/hevc" 2>/dev/null
+rm -f "$BASE/oes-hevc-load.sh" /etc/oes-hevc.enable /run/oes-hevc.ready 2>/dev/null
+rm -f /etc/systemd/system/ai_manager.service.d/zzz-det-npu.conf 2>/dev/null
+rmdir /etc/systemd/system/ai_manager.service.d 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+log "[HEVC] 已回滚（上电服务与模块已撤，HEVC 硬编关闭；H.264 硬编不受影响）"
+
+# NPU 面板真实占用回滚（v5.9.20：oes-npu-realload / galcore/load 覆盖挂载）
+# 顺序：先停服务（其 SIGTERM 会自动解除 bind-mount）→ 再确认挂载已撤 → 删文件。
+systemctl disable --now oes-npu-realload.service 2>/dev/null
+sleep 1
+if grep -qs " /sys/kernel/debug/galcore/load " /proc/self/mounts; then
+    umount /sys/kernel/debug/galcore/load 2>/dev/null \
+        && log "[NPU-LOAD] 已解除 galcore/load 覆盖挂载"
+fi
+rm -f /etc/systemd/system/oes-npu-realload.service \
+      "$BASE/npu/oes-npu-realload.py" /run/oes-npu-load/load 2>/dev/null
+rmdir /run/oes-npu-load 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+log "[NPU-LOAD] 已回滚（面板 NPU 占用恢复为驱动原生计数器）"
+
+# ---------------------------------------------------------------- NPU 内核模块
+log "[NPU] 回滚内核模块"
+# ★ v5.9.21：守卫试装体系清理（须在 modprobe 厂商 galcore 之前移除 blacklist）
+systemctl disable oes-npu-try.service oes-npu-confirm.timer >/dev/null 2>&1
+rm -f /etc/systemd/system/oes-npu-try.service \
+      /etc/systemd/system/oes-npu-confirm.service \
+      /etc/systemd/system/oes-npu-confirm.timer \
+      /etc/modprobe.d/zz-oes-npu-trial.conf
+systemctl daemon-reload
+log "[NPU] 守卫试装体系已移除（try/confirm 服务 + blacklist）"
+# ★ v5.9.38（用户实测：卸载后飞牛 Web 的 NPU 环消失）：
+#   旧写法 `lsmod | grep -q '^galcore ' && { rmmod ... }` 用 && 串联，rmmod 因模块
+#   被相册/推理进程占用而失败时被静默短路；随后 "if ! lsmod" 又因为模块仍在而整段
+#   跳过 ⇒ 磁盘上换成了原厂 ko，内存里还是旧模块；一旦稍后有人成功 rmmod，就再也
+#   没人 modprobe ⇒ /dev/galcore 消失 ⇒ resmon 的 npu 数组为空 ⇒ 前端
+#   `if (!t.num) return null` 直接不画环（这就是「NPU 圈丢失」）。
+#   现改为：先停占用方 → 尽量 rmmod → 换原厂 ko → **无条件确保最终已加载**
+#   → 重启 resmon/sysinfo 让飞牛立刻重新枚举。
+for _svc in ai_manager.service trim-ai-manager.service com.trim.aimgr.service \
+            ai-insight.service trim-ai-insight.service; do
+    systemctl stop "$_svc" >/dev/null 2>&1 && log "[NPU] 已停 $_svc（释放 galcore）"
+done
+pkill -f 'ai_manager' >/dev/null 2>&1 || true
+pkill -f 'ai-insight' >/dev/null 2>&1 || true
+sleep 1
+if lsmod | grep -q '^galcore '; then
+    if _try_rmmod galcore; then
+        log "[NPU] 已卸载 galcore"
+    else
+        log "[NPU][注意] rmmod galcore 未成功（被占用或判定死锁）⇒ 保留当前模块继续运行，NPU 环不受影响"
+    fi
+fi
+GAL=$(modinfo -n galcore 2>/dev/null)
+[ -n "$GAL" ] || GAL="/lib/modules/$KVER/updates/trim/amlogic-gx-vendor-drivers/galcore.ko"
+if [ -f "$BK/galcore.ko.vendor" ]; then
+    cp -f "$BK/galcore.ko.vendor" "$GAL" && log "[NPU] 已恢复原厂 galcore.ko → $GAL"
+else
+    [ -f "$GAL" ] && { rm -f "$GAL"; log "[NPU] 已删除本包 galcore.ko（无原厂备份可恢复）"; }
+fi
+rm -f /etc/modprobe.d/zz-oes-npu-sram.conf /etc/modprobe.d/zz-oes-npu-sram.conf.bak* 2>/dev/null
+rm -f /etc/modules-load.d/oes-npu.conf 2>/dev/null
+log "[NPU] 已清理 modprobe.d / modules-load.d 配置"
+depmod -a "$KVER" 2>/dev/null || depmod -a 2>/dev/null || true
+
+# ★ v5.9.38：无论上面 rmmod 是否成功，都确保 galcore 最终处于【已加载】状态。
+#   /dev/galcore 在位 = resmon 能枚举到 NPU = 前端会画 NPU 环。
+if ! { lsmod | grep -q '^galcore ' && [ -c /dev/galcore ]; }; then
+    modprobe galcore >/dev/null 2>&1 &
+    _gmp=$!
+    _gi=0
+    while [ "$_gi" -lt 20 ]; do
+        if [ -c /dev/galcore ]; then
+            wait "$_gmp" 2>/dev/null
+            log "[NPU] ✅ galcore 已回载（/dev/galcore 在位，Web NPU 环恢复）"
+            break
+        fi
+        kill -0 "$_gmp" 2>/dev/null || break
+        sleep 1
+        _gi=$((_gi+1))
+    done
+    if ! [ -c /dev/galcore ]; then
+        if kill -0 "$_gmp" 2>/dev/null; then
+            log "[NPU][注意] modprobe galcore 20s 未完成（热重载死锁特征，D 状态）⇒ NPU 需断电重启恢复"
+        else
+            log "[NPU][注意] 原厂 galcore 本轮未回载成功 ⇒ 重启一次即恢复（出厂加载机制仍在）"
+        fi
+    fi
+fi
+
+# ★★★ v6.2.9：**此处不再重启 resmon_service / sysinfo_service** ★★★
+#   v5.9.38 曾在这里重启这两个服务，目的是让飞牛立刻重新枚举 NPU、Web 的 NPU 环马上恢复。
+#   但 2026-12-02 09:21:52 真机抓到证据：应用中心「升级」过程中它们被重启的瞬间，
+#   飞牛 Web 前端拿不到 RPC 接口 ⇒ 应用中心直接弹「无法更新 trim.hwaccel-a311d / Failed to fetch」，
+#   用户以为安装失败（实际后台一直在正常装）。日志原文：
+#       resmon_service.service: Failed with result 'exit-code'
+#       Stopped resmon_service.service - trim resmon service
+#       Stopping sysinfo_service.service - trim system info(RPC API)...
+#   而这两个服务在升级场景本来就毫无必要（马上要重装，装完还是一次重启）；
+#   在真卸载场景也没有意义（NPU 已还原成原厂，环本就不该有）。
+#   结论：整段去掉，NPU 环交给重启后的开机枚举 —— 升级流程中不再打断任何飞牛前端接口。
+if [ -c /dev/galcore ]; then
+    log "[NPU] NPU 环不在此处刷新（不再重启 resmon/sysinfo，避免打断应用中心前端接口）；重启后由开机枚举恢复"
+else
+    log "[NPU][注意] /dev/galcore 不在 ⇒ NPU 环需重启后恢复"
+fi
+
+# ---------------------------------------------------------------- NPU 用户态
+# 相册接入优先回滚（把原 insight.cpython-311-*.so 从备份包还原回 lib/）
+if grep -qs '^file|.*|ai-insight\.' "$MAN" 2>/dev/null; then
+    log "[ALBUM] 原厂 lib.insight 已由备份区还原（MANIFEST），跳过子脚本回滚（避免旧补丁覆盖原件）"
+elif [ -x "$BASE/npu/npu-album-rollback.sh" ]; then
+    log "[ALBUM] 回滚飞牛相册 lib.insight"
+    "$BASE/npu/npu-album-rollback.sh" >> "$LOG_FILE" 2>&1 \
+        && log "[ALBUM] 已回滚（原厂 CPU 实现已复原）" \
+        || log "[ALBUM][注意] 相册回滚未完全成功，请查 $BASE/npu/npu-album-rollback.sh"
+fi
+# img2vec 劫持层回滚（移除 <cp311>/onnxruntime.py，恢复原厂纯 CPU 行为）
+if grep -qs '^file|.*|ai-onnxruntime\.py|' "$MAN" 2>/dev/null; then
+    log "[I2V] 原厂 onnxruntime.py 已由备份区还原（MANIFEST），跳过子脚本回滚（避免旧补丁覆盖原件）"
+elif [ -x "$BASE/npu/img2vec-rollback.sh" ]; then
+    log "[I2V] 回滚飞牛相册 img2vec 劫持层"
+    "$BASE/npu/img2vec-rollback.sh" >> "$LOG_FILE" 2>&1 \
+        && log "[I2V] 已回滚（img2vec 恢复原厂 CPU 行为）" \
+        || log "[I2V][注意] img2vec 回滚未完全成功，请查 $BASE/npu/img2vec-rollback.sh"
+else
+    # 兜底：即使脚本丢了也把劫持层清掉
+    _I2V_APP=/usr/trim/lib/ai_manager/com.trim.img2vec/cp311
+    if [ -f "$_I2V_APP/onnxruntime.py" ]; then
+        rm -f "$_I2V_APP/onnxruntime.py"
+        [ -f "$_I2V_APP/onnxruntime.py.oesorig" ] && mv -f "$_I2V_APP/onnxruntime.py.oesorig" "$_I2V_APP/onnxruntime.py"
+        rm -rf "$_I2V_APP/__pycache__"
+        pkill -f '[i]mg2vec\.bin' 2>/dev/null || true
+        log "[I2V] 已直接移除 $_I2V_APP/onnxruntime.py"
+    fi
+fi
+rm -rf "$BASE/npu" 2>/dev/null
+rm -f /etc/ld.so.conf.d/oes-npu.conf 2>/dev/null
+# 清掉 SONAME 兜底软链（若曾创建）
+if [ -L /usr/lib/libOpenVX.so ] && [ "$(readlink /usr/lib/libOpenVX.so)" = "$BASE/npu/lib/libOpenVX.so" ]; then
+    rm -f /usr/lib/libOpenVX.so
+fi
+rm -rf "$STATE/npu-models" "$STATE/src" 2>/dev/null
+command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null
+log "[NPU] 已删除私有库 / 模型 / ld.so.conf.d 条目"
+
+# ---------------------------------------------------------------- DTB 回滚（v3.5.1 编码器节点注入；v3.9.6 加固）
+# v3.9.5 实测缺陷：仅当 $BK/dtb-vpu.dtb.vendor 存在时才回滚，备份缺失时静默跳过
+# ⇒ fnEnv.txt 仍指向 oes-hwaccel-vpu.dtb（用户卸载后仍在用注入版 DTB 引导）。
+# 现改为三级回退 + 每个分支都明确记日志：
+#   ① $BK/dtb-vpu.dtb.vendor + $BK/fnEnv.txt.vendor（本包安装时备份）
+#   ② /boot/fnEnv.txt.pre-vpu（早期版本/人工备份，仅还原 fdtfile 行）
+#   ③ 两者皆缺：保留注入 dtb 但明确警告，绝不谎报「已回滚」
+# 本包注入的 DTB 文件属于新建产物：只要 fnEnv.txt 已不再引用它，就删掉。
+# （§0 已把 fnEnv.txt 恢复成原件，所以新装用户走到这里时它必然已不再被引用；
+#   老版本无 MANIFEST 的情况仍走下面三段式回滚，避免删出"悬空 fdtfile"。）
+if [ -f /boot/dtb/amlogic/oes-hwaccel-vpu.dtb ] \
+   && ! grep -qs "^fdtfile=.*oes-hwaccel-vpu" /boot/fnEnv.txt; then
+    rm -f /boot/dtb/amlogic/oes-hwaccel-vpu.dtb \
+        && log "[DTB] 已删除本包注入的 /boot/dtb/amlogic/oes-hwaccel-vpu.dtb"
+fi
+
+if grep -qs "^fdtfile=amlogic/oes-hwaccel-vpu.dtb" /boot/fnEnv.txt; then
+    _dt_rolled=0
+    if [ -f "$BK/dtb-vpu.dtb.vendor" ]; then
+        _vf=$(sed -n 's/^fdtfile=//p' "$BK/fnEnv.txt.vendor" 2>/dev/null | tr -d '\r"')
+        [ -n "$_vf" ] || _vf=amlogic/meson-g12b-a311d-oes.dtb
+        if cp -f "$BK/dtb-vpu.dtb.vendor" "/boot/dtb/$_vf" 2>/dev/null; then
+            sed -i "s|^fdtfile=.*|fdtfile=$_vf|" /boot/fnEnv.txt
+            rm -f /boot/dtb/amlogic/oes-hwaccel-vpu.dtb
+            log "[DTB] 已回滚 fdtfile → $_vf（原厂 DTB 已还原，补丁文件已删除）；★ 重启后回到原厂设备树"
+            _dt_rolled=1
+        fi
+    fi
+    if [ "$_dt_rolled" = 0 ] && [ -f /boot/fnEnv.txt.pre-vpu ]; then
+        # 用 pre-vpu 备份还原 fdtfile（注入的 dtb 文件保留，避免指向悬空文件）
+        _vf=$(sed -n 's/^fdtfile=//p' /boot/fnEnv.txt.pre-vpu 2>/dev/null | tr -d '\r"')
+        if [ -n "$_vf" ] && [ -f "/boot/dtb/$_vf" ]; then
+            sed -i "s|^fdtfile=.*|fdtfile=$_vf|" /boot/fnEnv.txt
+            log "[DTB] 已用 /boot/fnEnv.txt.pre-vpu 回滚 fdtfile → $_vf；注入文件 /boot/dtb/amlogic/oes-hwaccel-vpu.dtb 保留（原厂备份缺失，删除会造成悬空指针）"
+            _dt_rolled=1
+        fi
+    fi
+    [ "$_dt_rolled" = 1 ] || log "[DTB][警告] 无可用备份（$BK/dtb-vpu.dtb.vendor 与 /boot/fnEnv.txt.pre-vpu 均缺失），fdtfile 仍指向 oes-hwaccel-vpu.dtb，未回滚——请勿谎报成功"
+fi
+
+# ---------------------------------------------------------------- mediasrv.conf 还原（v3.8.1 §4.8）
+if [ -f "$BK/mediasrv.conf.orig" ] && [ -f /usr/trim/etc/mediasrv.conf ]; then
+    if cp -a "$BK/mediasrv.conf.orig" /usr/trim/etc/mediasrv.conf 2>/dev/null; then
+        log "[MEDIASRV] 已还原 mediasrv.conf（gpu.enable 回滚到安装前状态）"
+        systemctl restart mediasrv 2>/dev/null || true
+    else
+        log "[MEDIASRV][警告] 还原失败，备份仍在 $BK/mediasrv.conf.orig"
+    fi
+fi
+
+# ---------------------------------------------------------------- 通用文件
+for b in oesnpu oesgpu oes-hwaccel oes-npu-verify oes-vpu-verify oes_npu_infer oes-vpu oes-vpudec oes-vdec oes-cma-guard oes-dbguard oes-fnos-hwaccel oes-ocl-run oes-transcode; do rm -f "$SYSBIN/$b" 2>/dev/null; done
+
+# ---------------------------------------------------------------- v5.6.0 转码流水线
+# 卸掉常驻队列服务与私有前缀里的转码件。
+# ★ 队列目录默认保留（/var/spool/oes-transcode 里可能有用户已投递/已完成的任务记录），
+#   只在显式 OES_PURGE_SPOOL=1 时一并删除；日志同理保留在 /var/log/oes-transcoded.log。
+if [ -f /etc/systemd/system/oes-transcoded.service ] || [ -d "$BASE/v56" ]; then
+    systemctl disable --now oes-transcoded.service >/dev/null 2>&1
+    rm -f /etc/systemd/system/oes-transcoded.service 2>/dev/null
+    systemctl daemon-reload 2>/dev/null
+    log "[V56] 已移除 oes-transcoded.service"
+fi
+for f in "$BASE/bin/oes-transcode-mid" "$BASE/bin/oes-transcode" "$BASE/doc/oes-transcode.md"; do
+    [ -e "$f" ] && rm -f "$f" 2>/dev/null && log "[V56] 已移除 $f"
+done
+if [ -d "$BASE/v56" ]; then
+    rm -rf "$BASE/v56" 2>/dev/null && log "[V56] 已移除 $BASE/v56（队列守护与中段源码）"
+fi
+if [ "${OES_PURGE_SPOOL:-0}" = "1" ] && [ -d /var/spool/oes-transcode ]; then
+    rm -rf /var/spool/oes-transcode 2>/dev/null && log "[V56] 已移除 /var/spool/oes-transcode（OES_PURGE_SPOOL=1）"
+else
+    [ -d /var/spool/oes-transcode ] && log "[V56] 保留 /var/spool/oes-transcode（如要一并删除：OES_PURGE_SPOOL=1 重跑卸载）"
+fi
+
+# GPU OpenCL 运行时（v5.2.1）：独立前缀整体删除
+# ★★ v5.4.0 修正（审计发现）：v5.2.1 只 `rm -rf $BASE/ocl`，**漏了 /usr/lib/clc**
+#   —— 那是 rusticl 编译期写死的 libclc 内建库目录（无环境变量可改），本包往里放了
+#   两份 SPIR-V（spirv-mesa3d-.spv / spirv64-mesa3d-.spv，共 ~5.5MB），是**系统路径**
+#   里的唯一残留。虽然首装时该目录不存在（即"新增"而非"覆盖"），但卸载不删就是
+#   表里不一：用户以为卸干净了，/usr/lib/clc 还留着两个文件。
+#   现在：先走前缀自带的官方卸载入口（它按"只删自己那两个 .spv、目录不空则保留"
+#   的保守策略处理），再显式兜底一次。
+if [ -x "$BASE/ocl/oes-ocl-setup.sh" ]; then
+    sh "$BASE/ocl/oes-ocl-setup.sh" --uninstall >> "$LOG_FILE" 2>&1
+    # ★ 不写 `&& log .. || log ..` —— log() 的返回码会污染这条链，产生与事实相反的结论
+    _oclrc=$?
+    if [ "$_oclrc" = "0" ]; then
+        log "[OCL] 已执行 oes-ocl-setup.sh --uninstall"
+    else
+        log "[OCL][注意] oes-ocl-setup.sh --uninstall 返回非 0（$_oclrc），继续用兜底清理"
+    fi
+fi
+# ★★ v5.4.0 修正（卸载实测暴露的误导日志）：
+#   旧写法 `rmdir /usr/lib/clc && log "已删除" || log "还有其它文件，已保留目录"`
+#   有双重毛病：① 先 `rm -f` 两个 .spv 再 rmdir，但目录往往**已被上面 oes-ocl-setup.sh
+#   --uninstall 删掉**，此时 rmdir 必然失败（ENOENT）⇒ 落入 `||` 分支，打出「已保留目录」——
+#   与事实完全相反（设备实测 /usr/lib/clc 已不存在）；② log() 返回码同样会污染 &&/|| 链。
+#   ⇒ 改为先判目录存在性，再分三种结果如实报告。
+rm -f /usr/lib/clc/spirv-mesa3d-.spv /usr/lib/clc/spirv64-mesa3d-.spv 2>/dev/null
+if [ ! -e /usr/lib/clc ]; then
+    log "[OCL] /usr/lib/clc 已不存在（由 oes-ocl-setup.sh 清理完毕）"
+elif rmdir /usr/lib/clc 2>/dev/null; then
+    log "[OCL] 已删除 /usr/lib/clc（本包投放的两个 libclc SPIR-V 内建库）"
+else
+    log "[OCL][注意] /usr/lib/clc 内还有其它文件，已保留目录（仅删除本包的两个 .spv）"
+fi
+rm -rf "$BASE/ocl" 2>/dev/null
+for p in oes_gpu_verify gl_render_probe egl_probe vpu-probe-safe; do rm -f "$KOLIB/$p" 2>/dev/null; done
+rm -f "$BASE/probes/oes-vpu-verify.sh" 2>/dev/null
+rm -rf "$BASE/vpu" "$BASE/src" 2>/dev/null
+rm -f /etc/udev/rules.d/90-oes-hwaccel.rules 2>/dev/null
+rm -f "$BASE"/lib/galcore_abi_shim*.so 2>/dev/null
+# 备份区收尾：只有**全部恢复成功**（_rs_bad=0）才删；有失败则原样保留，
+# 否则就毁掉了唯一能回滚的副本。数据盘上的目录用 rmdir，只删空目录。
+if [ "${_rs_bad:-0}" = "0" ]; then
+    rm -rf "$BK" 2>/dev/null
+    rmdir "$(dirname "$BK")"/oes-backup 2>/dev/null
+    log "[备份] 已清理备份区 $BK（全部原件已恢复）"
+else
+    log "[备份][注意] 有 ${_rs_bad} 项恢复失败 ⇒ 备份区保留在 $BK，请人工核对后再删"
+fi
+rmdir "$BASE/lib" "$BASE/probes" "$BASE/bin" "$BASE" 2>/dev/null
+
+# 历史遗留
+for f in /etc/systemd/system/oes-npu-sram-guard.service /usr/local/sbin/oes-npu-sram-guard.sh; do
+    [ -e "$f" ] && rm -f "$f"
+done
+
+# ---------------------------------------------------------------- 历史遗留 systemd 单元清理（v3.9.6 新增）
+# v3.9.2/v3.9.5 两次卸载实测：oes-blackbox / oes-conf-guard(.service/.timer) / oes-vc1-test
+# 四个旧单元残留未清 ⇒ 应用中心卸载收尾判定异常，UI 弹「未知错误」。
+for _u in oes-blackbox.service oes-conf-guard.service oes-conf-guard.timer oes-vc1-test.service \
+          oes-blackbox.timer oes-cma-guard.service oes-dbguard.service oes-dbguard.timer; do
+    systemctl disable --now "$_u" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$_u" 2>/dev/null || true
+done
+# 兜底：清掉本包**自己**的 systemd 单元。
+# ★ v4.6.0 修正：原先是通配 `rm -f /etc/systemd/system/oes-*.service`，
+#   会把命名巧合的**第三方**单元一并删掉（实测第三方修复包 oes-clkfix.service
+#   就被误删）。改为显式白名单，只删本包 install_callback 装过的那几个。
+for _u in oes-vpu.service oes-vpu-dec.service oes-venc-enc.service oes-gpuc.service \
+          oes-cavfix.service oes-cma-guard.service oes-cma-guard.timer \
+          oes-dbguard.service oes-dbguard.timer \
+          oes-hwaccel-boot.service; do
+    rm -f "/etc/systemd/system/$_u" 2>/dev/null || true
+done
+# v5.4.0：unit 的 drop-in 目录（历史版本创建过、但内容为空）一并收干净
+for _d in /etc/systemd/system/oes-venc-enc.service.d /etc/systemd/system/oes-vpu-dec.service.d \
+          /etc/systemd/system/oes-gpuc.service.d /etc/systemd/system/oes-cavfix.service.d; do
+    rm -rf "$_d" 2>/dev/null || true
+done
+rm -f /etc/logrotate.d/oes-vencd 2>/dev/null || true
+rm -f /var/lib/oes-hwaccel/auto-reboot.pending 2>/dev/null || true
+# v6.2.5+：安装期登记的产物清单必须删掉。
+#   否则卸载后重装时，新安装会读到这份「上一代」清单做差集，
+#   把新版同一路径的文件判成"本版已移除"而误删。
+rm -f "$STATE/installed-files.list" 2>/dev/null || true
+rm -f /tmp/_oes_oldlist.* 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
+systemctl reset-failed 2>/dev/null || true
+log "[遗留] 历史 systemd 单元已清理"
+
+# ---------------------------------------------------------------- 工作目录彻底清理（v3.9.6：rmdir → rm -rf 兜底）
+# 旧版用 rmdir 只能删空目录，任何残留文件都会让 /usr/local/oes-hwaccel 留存。
+# ---- 载荷根清理（v5.9.5：ocl/npu/lib 已搬至数据盘并软链回 $BASE）----
+# 注意：上面各段的 rm -rf "$BASE/ocl" / "$BASE/npu" 只会删掉**软链本身**（rm 不跟随符号链接），
+#       数据盘上的实体必须在这里整目录清掉，否则卸载后残留约 459MB。
+#       白名单校验，防止 payload-root 被篡改导致误删其它目录。
+if [ -f "$STATE/payload-root" ]; then
+    _pr=$(cat "$STATE/payload-root" 2>/dev/null)
+    case "$_pr" in
+        /vol1/oes-hwaccel-data|/vol2/oes-hwaccel-data)
+            if [ -d "$_pr" ]; then
+                if rm -rf "$_pr" 2>/dev/null; then
+                    log "[搬迁] 已清理数据盘载荷 $_pr"
+                else
+                    log "[搬迁][注意] $_pr 清理失败，请手工删除"
+                fi
+            fi ;;
+        "") : ;;
+        *) log "[搬迁][注意] payload-root 内容异常（$_pr），拒绝自动删除" ;;
+    esac
+fi
+# 载荷根记录本身也要删，否则卸载后会留下一个指向已删目录的悬空标记
+rm -f "$STATE/payload-root" 2>/dev/null || true
+
+rm -rf "$BASE" 2>/dev/null || true
+rm -f /dev/amvenc_avc 2>/dev/null || true   # devtmpfs 残留节点（无害，顺手清）
+
+systemctl daemon-reload 2>/dev/null || true
+
+# ★ v6.2.17：保留当前内核启动项（升级流程专用）
+#   2026-12-04 实测：升级 6.2.16 时 §0 按 MANIFEST 把 fnEnv.txt 整体还原成
+#   安装前的备份（kernelfile=vmlinuz-6.18.18.c1191-trim），但载荷模块都是
+#   c1278 编译 ⇒ 重启后 vermagic 全不匹配、VPU/NPU/HEVC 全挂。
+#   卸载本身不该改变「当前正在跑的内核」这一事实，故还原后把 kernelfile
+#   校正回 uname -r（仅当对应 vmlinuz 存在时），fdtfile 仍照常回滚。
+_KV="$(uname -r)"
+case "$_KV" in
+    6.18.18.c[0-9]*-trim)
+        if [ -f /boot/fnEnv.txt ] && [ -f "/boot/vmlinuz-$_KV" ]; then
+            if ! grep -qx "kernelfile=vmlinuz-$_KV" /boot/fnEnv.txt; then
+                sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$_KV|" /boot/fnEnv.txt 2>/dev/null \
+                    && log "[BOOT] 卸载保留当前内核 kernelfile=vmlinuz-$_KV（避免升级后 vermagic 错配）"
+            fi
+        fi
+        ;;
+esac
+
+log "卸载完成（GPU/NPU 已回到出厂态；DTB/fnEnv.txt 回滚结果见上方 [DTB] 行，重启后生效）"
+
+# ---------------------------------------------------------------------------
+# 卸载后自动重启（v4.0.0）
+#   为什么必须重启：本包在安装时替换了 fdtfile（原厂 DTB ↔ oes-hwaccel-vpu.dtb）
+#   并加载了自编译 galcore/panfrost。卸载只把 fdtfile 改回原厂值，
+#   但 GPT/内核/驱动均已按注入态运行 ⇒ 不重启则 NPU/GPU 处于半状态。
+#   用户此前实测确认：卸载后不重启，再次安装其他版本会踩到旧驱动实例。
+#
+#   时序安全设计（绝不能"没卸完就重启"）：
+#     * 由后台独立会话（setsid + nohup）承担 sleep+reboot，主脚本走完 exit 0；
+#       确保 app-center 先收到卸载完成，再发生重启。
+#     * 延时默认 OES_REBOOT_DELAY 秒（缺省 15）。
+#     * OES_AUTO_REBOOT=0 可关闭。
+#   注：脚本落 /usr/local/sbin（$BASE 马上要被清掉，不能放那里）。
+# ---------------------------------------------------------------------------
+_arm_auto_reboot() {
+    _d="${OES_REBOOT_DELAY:-60}"
+    case "$_d" in (*[!0-9]*|'') _d=60 ;; esac
+    _s=/usr/local/sbin/oes-hwaccel-auto-reboot.sh
+    cat > "$_s" <<'AREOF'
+#!/bin/bash
+# 由 trim.hwaccel-a311d 卸载回调排程；延时后重启，让原厂 DTB 生效。
+# ★ v6.2.8 双保险：醒来自查一次「是否其实在升级链路里」，命中就放弃重启。
+#   卸载侧主判据是 .appstore-upgrade-rollback-* 目录，但落点可能随 appcenter 改版变化，
+#   所以再用「安装回调正在运行」的运行时标志兜一层 —— 宁可少重启一次，也不能砍断升级。
+d="${1:-60}"
+logf=/var/log/oes-hwaccel-reboot.log
+{
+  echo "[$(date '+%F %T')] (uninstall) auto-reboot scheduled, sleeping ${d}s"
+} >> "$logf" 2>/dev/null
+sleep "$d"
+if [ -f /run/oes-hwaccel-install.running ]; then
+  echo "[$(date '+%F %T')] (uninstall) 安装回调正在运行 ⇒ 放弃重启（升级链路）" >> "$logf" 2>/dev/null
+  rm -f "$0" 2>/dev/null
+  exit 0
+fi
+_up=""
+for _u in /var/apps/.appstore-upgrade-rollback-* \
+          /usr/local/apps/.appstore-upgrade-rollback-* \
+          /vol*/@appcenter/.appstore-upgrade-rollback-*; do
+  [ -d "$_u" ] && { _up="$_u"; break; }
+done
+if [ -n "$_up" ]; then
+  echo "[$(date '+%F %T')] (uninstall) 升级备份目录 $(basename "$_up") 仍在 ⇒ 放弃重启（升级链路）" >> "$logf" 2>/dev/null
+  rm -f "$0" 2>/dev/null
+  exit 0
+fi
+{
+  echo "[$(date '+%F %T')] (uninstall) issuing reboot now"
+  sync
+} >> "$logf" 2>/dev/null
+sync
+systemctl reboot 2>/dev/null || /sbin/reboot 2>/dev/null || reboot
+# 自清理（重启已发起，此段通常不会执行到；若 reboot 失败则留下便于复查）
+rm -f "$0" 2>/dev/null
+AREOF
+    chmod 755 "$_s" 2>/dev/null || true
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup "$_s" "$_d" >/dev/null 2>&1 &
+    else
+        nohup "$_s" "$_d" >/dev/null 2>&1 &
+    fi
+    log "[REBOOT] ★ 已排程 ${_d}s 后自动重启（卸载逻辑已全部完成，重启让原厂 DTB 生效）"
+    log "[REBOOT]    关闭方式：OES_AUTO_REBOOT=0；调整延时：OES_REBOOT_DELAY=30"
+}
+
+# ═════════════════════════════════════════════════════════════════════════
+# ██ v5.9.18 GPU 增强段卸载：精确回滚，不影响既有功能 █
+# ═════════════════════════════════════════════════════════════════════════
+_ug_log() { log "[GPU-ENH] $*"; }
+GBASE=/usr/local/oes-hwaccel
+KVER=$(uname -r)
+GMODDIR="/lib/modules/$KVER/updates/oes-hwaccel"
+
+# 1) 停守护 timer/service
+systemctl disable --now oes-transcode-guard.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/oes-transcode-guard.timer /etc/systemd/system/oes-transcode-guard.service
+_ug_log "已移除转码卡死守护"
+
+# 2) 停切换服务
+systemctl disable --now oes-mpgpu-real.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/oes-mpgpu-real.service
+systemctl daemon-reload 2>/dev/null || true
+_ug_log "已移除 oes-mpgpu-real.service"
+
+# 3) 卸 real、回 faux（保证 /dev/mali0 与面板不丢）
+if lsmod 2>/dev/null | grep -q '^oes_mpgpu_real '; then
+    _try_rmmod oes_mpgpu_real && _ug_log "已卸载 oes_mpgpu_real"
+fi
+if ! lsmod 2>/dev/null | grep -q '^oes_faux_mali '; then
+    if [ -f "$GBASE/backup/oes_faux_mali.ko.v5.9.17" ]; then
+        cp -f "$GBASE/backup/oes_faux_mali.ko.v5.9.17" "$GBASE/lib/oes_faux_mali.ko" 2>/dev/null
+        modprobe oes_faux_mali 2>/dev/null || insmod "$GMODDIR/oes_faux_mali.ko" 2>/dev/null
+        _ug_log "已换回 v5.9.17 faux 模块"
+    fi
+fi
+
+# 4) 清文件（备份保留，供人工复查）
+rm -f "$GBASE/lib/oes_mpgpu_real.ko" "$GMODDIR/oes_mpgpu_real.ko"
+rm -f "$GBASE/bin/oes-mpgpu-switch.sh" /usr/local/bin/oes-mpgpu-switch
+rm -f "$GBASE/bin/oes-perf-fix.sh" /usr/local/bin/oes-perf-fix
+rm -f "$GBASE/bin/oes-transcode-guard.sh" /usr/local/bin/oes-transcode-guard
+rm -f "$GBASE/src/oes_mpgpu_real.c"
+rm -rf /var/lib/oes-mpgpu /var/lib/oes-transcode-guard
+depmod -a 2>/dev/null || true
+_ug_log "已清理增强载荷（备份留在 $GBASE/backup/）"
+
+# 5) oes-transcode 若被 perf-fix 改过，还原备份版
+if [ -f "$GBASE/backup/oes-transcode.orig" ] && grep -q 'OES_PATCHED_DEC' "$GBASE/bin/oes-transcode" 2>/dev/null; then
+    install -m 0755 "$GBASE/backup/oes-transcode.orig" "$GBASE/bin/oes-transcode"         && _ug_log "oes-transcode 已还原为 perf-fix 之前的版本"
+fi
+# ═══════════════════════════════增强段卸载结束═══════════════════════════════
+
+# ---- CPUINFO 性能补丁 ----
+systemctl disable --now oes-cpuinfo-fix.service >/dev/null 2>&1
+rm -f /etc/systemd/system/oes-cpuinfo-fix.service
+systemctl daemon-reload 2>/dev/null
+rm -f /usr/local/oes-hwaccel/oes-cpuinfo-fix.sh
+rm -rf /usr/local/oes-hwaccel/cpuinfo 2>/dev/null
+echo "[CPUINFO] 已移除解码性能补丁单元与模块"
+
+# =============================================================== 前端还原（已前移到脚本开头）
+# v6.2.5 之前这里只认旧版 oes-resmon-patch.py；v6.2.5~v6.2.6 把新版调用放在这里，
+# 但它依赖的 $BASE/panel/oes-www-patch.py 在升级链路上可能已被清掉 ⇒ 静默跳过（12-01 事故）。
+# v6.2.7 起统一由开头 _www_restore() 完成（含兜底快照 + 持久日志），此处只回报结果。
+if [ "${_WWW_RC:-1}" = "0" ]; then
+    log "[WWW] 前端还原：成功（详见上方 [WWW] 行）"
+else
+    log "[WWW] !! 前端还原：未完成（rc=${_WWW_RC}），线上可能仍带注入痕迹；重启后整站还原会再兜一次"
+fi
+
+# =============================================================== 面板卸载（v5.9.25）
+systemctl stop oes-panel.service 2>/dev/null
+systemctl disable oes-panel.service 2>/dev/null
+rm -f /etc/systemd/system/oes-panel.service 2>/dev/null
+# v6.2.10：前端开机补齐单元也随包移除，别留悬空单元（否则开机会报 not-found）
+systemctl disable oes-www-boot.service 2>/dev/null
+rm -f /etc/systemd/system/oes-www-boot.service 2>/dev/null
+rm -f /etc/oes-hwaccel/www-apply-pending 2>/dev/null
+rm -rf /usr/local/oes-hwaccel/panel 2>/dev/null
+systemctl daemon-reload 2>/dev/null
+echo "[PANEL] 已移除实时状态面板（:9099）"
+
+# =============================================================== VP9 卸载（v5.9.24）
+# 只清 VP9 专属文件；oes-vdec.conf 的 vp9_need_prefix 行移除，multiplanar 保留（HEVC/AVS2 需要）
+sed -i '/vp9_need_prefix/d' /etc/modprobe.d/oes-vdec.conf 2>/dev/null
+rm -f /usr/local/oes-hwaccel/vp9/oes-vp9-dec /usr/local/oes-hwaccel/bin/oes-vp9-trans 2>/dev/null
+rm -f /usr/local/bin/oes-vp9-trans 2>/dev/null
+echo "[VP9] 已移除 VP9 硬解工具与前缀参数"
+
+# =============================================================== AVS2 卸载（v5.9.23）
+# 还原微码 + 删工具 + 删模块自加载。放在 install 已建好的日志/变量上下文里使用。
+if [ -f /lib/firmware/video/video_ucode.bin.oes-bak ]; then
+    cp -f /lib/firmware/video/video_ucode.bin.oes-bak /lib/firmware/video/video_ucode.bin 2>/dev/null \
+        && mv -f /lib/firmware/video/video_ucode.bin.oes-bak /lib/firmware/video/video_ucode.bin.oes-restored 2>/dev/null \
+        && echo "[AVS2] 微码已还原为系统原版"
+fi
+rm -f /etc/modules-load.d/oes-avs2.conf 2>/dev/null
+rm -rf /usr/local/oes-hwaccel/avs2 2>/dev/null
+rm -f /usr/local/oes-hwaccel/bin/oes-avs2-trans 2>/dev/null
+rm -f /usr/local/bin/oes-avs2-trans 2>/dev/null
+
+# ★ v6.2.7：先落「链路已正常完成」标记，让兜底 watchdog 自动退出（否则 15 分钟后再重启一次）
+touch "$DONE_FLAG" 2>/dev/null
+[ "${MOD_STUCK:-0}" = "1" ] && log "[WATCHDOG] 本次存在模块操作死锁，重启是唯一干净出路（已排程）"
+
+# ★ v6.2.7：区分「纯卸载」与「升级中的卸载」。
+#   飞牛升级 = 备份 → uninstall_callback → 解包 → install_callback，全程串行不重启。
+#   若卸载在这里排 15s 重启，就会在解包/安装进行中把设备重启掉，安装半途而废。
+#   升级的可靠标志：appcenter 会建 .appstore-upgrade-rollback-<app>-<reqid> 目录
+#   （纯卸载不建）。检测到它就不排立即重启，交给安装回调完成后的 120s 重启；
+#   开头武装的 900s 兜底 watchdog 仍在，安装若卡死照样会自愈。
+# ★ v6.2.8：备份目录的**真实落点**是 /var/apps/（根分区），不是 /volN/@appcenter/。
+#   2026-12-01 15:25 真机 E2E 实测：把备份放在 /vol1/.appstore-upgrade-rollback-* 时
+#   卸载回调仍然排了 15s 重启 —— 说明只查 /volN/@appcenter 会漏判，升级链路照样被打断。
+#   现改为「多路径直查 + find 兜底」，任一命中即认定升级中。
+_UPG_HIT=""
+for _ud in /var/apps/.appstore-upgrade-rollback-* \
+           /usr/local/apps/.appstore-upgrade-rollback-* \
+           /vol1/@appcenter/.appstore-upgrade-rollback-* \
+           /vol2/@appcenter/.appstore-upgrade-rollback-* \
+           /vol[0-9]/@appcenter/.appstore-upgrade-rollback-* \
+           /vol[0-9][0-9]/@appcenter/.appstore-upgrade-rollback-*; do
+    [ -d "$_ud" ] && { _UPG_HIT="$_ud"; break; }
+done
+if [ -z "$_UPG_HIT" ]; then
+    _UPG_HIT=$(find /var/apps /usr/local/apps /vol[0-9] /vol[0-9][0-9] \
+                    -maxdepth 2 -name '.appstore-upgrade-rollback-*' -type d 2>/dev/null | head -1)
+fi
+if [ -n "$_UPG_HIT" ]; then
+    log "[REBOOT] 检测到应用中心升级流程（$(basename "$_UPG_HIT")）⇒ 不排立即重启"
+    log "[REBOOT]    安装回调完成时会自行重启；若安装卡死，900s 兜底 watchdog 会强制重启"
+elif [ "${OES_AUTO_REBOOT:-1}" = "1" ]; then
+    _arm_auto_reboot
+else
+    log "[REBOOT] 已按要求跳过自动重启（OES_AUTO_REBOOT=0）；建议手动重启一次以让原厂 DTB 生效"
+fi
+exit 0

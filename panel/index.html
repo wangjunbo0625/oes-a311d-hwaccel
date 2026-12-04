@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OES 运行状态</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="page">
+  <div class="head">
+    <div class="h1">运行状态</div>
+    <div class="h2" id="uptime">OES</div>
+  </div>
+
+  <div class="grid">
+    <!-- CPU -->
+    <div class="card">
+      <div class="card-head">
+        <span class="ico">CPU</span>
+        <span class="name">CPU</span>
+      </div>
+      <div class="card-body">
+        <div class="metrics">
+          <div class="m"><span class="k">温度</span><span class="v" id="cpu-temp">--</span></div>
+        </div>
+        <svg class="ring" viewBox="0 0 100 100">
+          <circle class="tr" cx="50" cy="50" r="42"/>
+          <circle class="br blue" id="cpu-bar" cx="50" cy="50" r="42"
+                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <text class="ptxt" id="cpu-val" x="50" y="56">--</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- 内存 -->
+    <div class="card">
+      <div class="card-head">
+        <span class="ico">RAM</span>
+        <span class="name">内存</span>
+      </div>
+      <div class="card-body">
+        <div class="metrics">
+          <div class="m"><span class="k">已使用</span><span class="v" id="mem-used">-- GB</span></div>
+        </div>
+        <svg class="ring" viewBox="0 0 100 100">
+          <circle class="tr" cx="50" cy="50" r="42"/>
+          <circle class="br blue" id="mem-bar" cx="50" cy="50" r="42"
+                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <text class="ptxt" id="mem-val" x="50" y="56">--</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- GPU -->
+    <div class="card">
+      <div class="card-head">
+        <span class="ico">GPU</span>
+        <span class="name">GPU</span>
+      </div>
+      <div class="card-body">
+        <div class="metrics">
+          <div class="m"><span class="k">频率</span><span class="v sm" id="gpu-mhz">-- MHz</span></div>
+        </div>
+        <svg class="ring" viewBox="0 0 100 100">
+          <circle class="tr" cx="50" cy="50" r="42"/>
+          <circle class="br blue" id="gpu-bar" cx="50" cy="50" r="42"
+                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <text class="ptxt" id="gpu-val" x="50" y="56">0%</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- VPU -->
+    <div class="card">
+      <div class="card-head">
+        <span class="ico">VPU</span>
+        <span class="name">VPU 硬解</span>
+      </div>
+      <div class="card-body">
+        <div class="metrics">
+          <div class="m"><span class="k">解码</span><span class="v sm" id="vpu-codec">空闲</span></div>
+          <div class="m"><span class="k">帧率</span><span class="v sm" id="vpu-fps">0 fps</span></div>
+        </div>
+        <svg class="ring" viewBox="0 0 100 100">
+          <circle class="tr" cx="50" cy="50" r="42"/>
+          <circle class="br green" id="vpu-bar" cx="50" cy="50" r="42"
+                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <text class="ptxt" id="vpu-val" x="50" y="56">0%</text>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot" id="foot">GPU 频率档位 · VPU 取 /sys/class/vdec 实时帧计数 · 每 2 秒刷新</div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

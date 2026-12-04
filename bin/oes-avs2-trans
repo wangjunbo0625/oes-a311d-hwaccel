@@ -1,0 +1,84 @@
+#!/bin/bash
+# oes-avs2-trans —— AVS2 裸流硬解转码（A311D / G12B 的 amvdec_avs2 硬核）
+#
+# 用法:
+#   oes-avs2-trans [-o 输出.mp4] [-r 帧率] [-b 码率] [-c 编码器] [-p] 输入.avs2
+#     -o  输出文件（默认 输入名.hevc.mp4）
+#     -r  输入帧率（默认 25）
+#     -b  视频码率（默认 4000k）
+#     -c  编码器（默认 hevc_v4l2m2m，可换 h264_v4l2m2m / libx265）
+#     -p  只探测不转码（打印分辨率/帧数）
+#
+# 依赖: /usr/local/oes-hwaccel/test/avs2dec2（AVS2 硬解）+ amvdec_avs2_v4l 模块
+#       + QWRT 版 avs2 微码（/lib/firmware/video/video_ucode.bin）
+set -u
+# 解码器查找：优先安装位置，回退到测试目录（开发机）
+DEC=${OES_AVS2DEC:-/usr/local/oes-hwaccel/avs2/oes_avs2_dec}
+[ -x "$DEC" ] || DEC=/usr/local/oes-hwaccel/test/avs2dec2
+FPS=25
+BR=4000k
+ENC=hevc_v4l2m2m
+OUT=""
+PROBE_ONLY=0
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+while getopts "o:r:b:c:ph" a; do
+  case $a in
+    o) OUT=$OPTARG ;;
+    r) FPS=$OPTARG ;;
+    b) BR=$OPTARG ;;
+    c) ENC=$OPTARG ;;
+    p) PROBE_ONLY=1 ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+IN=${1:-}
+[ -z "$IN" ] && usage
+[ -r "$IN" ] || { echo "读不到输入: $IN" >&2; exit 1; }
+[ -x "$DEC" ] || { echo "缺硬解程序: $DEC" >&2; exit 1; }
+
+if ! lsmod | grep -q '^amvdec_avs2_v4l'; then
+  modprobe amvdec_avs2_v4l 2>/dev/null || true
+fi
+if ! grep -qw amvdec_avs2_v4l /proc/modules; then
+  echo "amvdec_avs2_v4l 未加载，先 modprobe amvdec_avs2_v4l" >&2; exit 1
+fi
+DEV=${OES_DEV:-/dev/video26}
+
+# 第一遍：只解前若干帧，从 compose 拿真实分辨率和总帧数
+PROBE=$(OES_DEV=$DEV OES_W=1920 OES_H=1080 OES_DW=0x1 \
+        "$DEC" "$IN" /dev/null ${OES_PROBE_FRAMES:-8} 2>&1 | grep -E '^(SIZE|ES )')
+W=$(echo "$PROBE" | awk '/^SIZE/{print $2}')
+H=$(echo "$PROBE" | awk '/^SIZE/{print $3}')
+NF=$(echo "$PROBE" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+[ -z "${W:-}" ] && { echo "探测失败，解码器未给出分辨率" >&2; exit 1; }
+
+DUR=$(awk -v n="${NF:-0}" -v f="$FPS" 'BEGIN{printf "%.2f", n/f}')
+echo "输入: $IN"
+echo "  分辨率 ${W}x${H}   帧数 ${NF:-?}   ${DUR}s @${FPS}fps"
+[ "$PROBE_ONLY" = 1 ] && exit 0
+
+[ -z "$OUT" ] && OUT="${IN%.*}.hevc.mp4"
+TMPD=$(dirname "$OUT")
+[ -d "$TMPD" ] || { echo "输出目录不存在: $TMPD" >&2; exit 1; }
+
+echo "  编码 $ENC  $BR  解码=硬解(avs2)  输出: $OUT"
+T0=$(date +%s.%N)
+OES_DEV=$DEV OES_W=1920 OES_H=1080 OES_DW=0x1 "$DEC" "$IN" - 2>/tmp/oes-avs2-dec.log | \
+  ffmpeg -nostdin -hide_banner -loglevel warning -y \
+    -f rawvideo -pix_fmt nv12 -s "${W}x${H}" -r "$FPS" -i - \
+    -c:v "$ENC" -b:v "$BR" -maxrate "$BR" -pix_fmt yuv420p "$OUT"
+RC=$?
+T1=$(date +%s.%N)
+GOT=$(sed -n 's/.*frames_out=\([0-9]*\).*/\1/p' /tmp/oes-avs2-dec.log | tail -1)
+DT=$(awk -v a="$T0" -v b="$T1" 'BEGIN{printf "%.2f", b-a}')
+if [ $RC -ne 0 ] || [ ! -s "$OUT" ]; then
+  echo "转码失败 (rc=$RC)，解码器日志: /tmp/oes-avs2-dec.log" >&2
+  tail -5 /tmp/oes-avs2-dec.log >&2
+  exit 1
+fi
+FPS_OUT=$(awk -v n="${GOT:-0}" -v t="$DT" 'BEGIN{ if(t>0) printf "%.1f", n/t; else print 0 }')
+SZ=$(du -h "$OUT" | awk '{print $1}')
+echo "完成: $GOT 帧 / ${DT}s  = ${FPS_OUT} fps   $SZ"

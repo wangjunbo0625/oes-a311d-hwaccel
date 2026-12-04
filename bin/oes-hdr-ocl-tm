@@ -1,0 +1,47 @@
+#!/bin/bash
+# oes-hdr-ocl-tm —— ⑬ HDR→SDR 色调映射 · Mali OpenCL 引擎（备用）
+#
+# 为什么有这东西：
+#   生产链默认走 oes_lut3d_gpu（GLES3.1 compute + 3D LUT，1080p ≈9ms/帧）。
+#   本工具是**另一条已实测打通**的路：ffmpeg 的 tonemap_opencl 滤镜跑在
+#   随包 rusticl(Mesa 25.2.8) + Mali-G52 上，1080p 34.4ms/帧（CPU 链 131.8ms）。
+#   用途：EGL/GLES 不可用（无 /dev/dri、界面异常）时的 HDR 兜底，以及对照基准。
+#
+# ★ 关键前提（否则必失败，已实锤）：
+#   ① 必须经 oes-ocl-run 启动 —— 系统 ICD 只注册了 PoCL(CPU)，而 PoCL 的
+#      valid_sw_formats 里**没有 P010**（只有 yuv444p10msble 等 4:4:4 MSB），
+#      tonemap_opencl 硬要求 sw_format==P010 ⇒ 系统 OpenCL 上 100% 报
+#      "Unsupported input format: yuv444p10msble" / -38。
+#   ② 必须给输入帧打 PQ 元数据（color_trc=smpte2084），否则 filter 直接 -38。
+#   ③ 必须让 tonemap 直接输出 nv12（format=nv12）——hwdownload 不做格式转换。
+#
+# 用法: oes-hdr-ocl-tm <输入> <输出.mp4> [宽x高] [算法]
+#   算法: hable(默认) | bt2390 | reinhard | mobius | clip | linear
+set -u
+IN=$1; OUT=$2; SIZE=${3:-1920x1080}; ALGO=${4:-hable}
+OCL=/usr/local/bin/oes-ocl-run
+FF=/usr/bin/ffmpeg
+[ -x "$OCL" ] || { echo "缺 $OCL（OpenCL 前缀未部署）"; exit 1; }
+[ -f "$IN" ] || { echo "缺输入 $IN"; exit 1; }
+
+# 目标尺寸不同时才插缩放（缩放也走 GPU，见 scale_opencl）
+if [ "$SIZE" = "src" ]; then
+	SCALE=""
+else
+	SCALE=",scale_opencl=w=${SIZE%x*}:h=${SIZE#*x}:format=nv12"
+fi
+
+echo "[oes-hdr-ocl-tm] $IN -> $OUT  ${SIZE}  algo=$ALGO"
+echo "[oes-hdr-ocl-tm] 设备: $($OCL /usr/bin/clinfo -l 2>&1 | tail -1)"
+time $OCL $FF -hide_banner -loglevel warning \
+	-init_hw_device opencl=ocl:0.0 -i "$IN" \
+	-vf "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc,format=p010le,hwupload=derive_device=opencl,tonemap_opencl=tonemap=$ALGO:transfer=bt709:format=nv12,hwdownload${SCALE},format=nv12" \
+	-c:v h264_v4l2m2m -b:v 8M -preset ultrafast \
+	"$OUT" 2>&1 | tail -12
+RC=${PIPESTATUS[0]}
+if [ $RC = 0 ] && [ -s "$OUT" ]; then
+	echo "[oes-hdr-ocl-tm] OK -> $OUT ($(stat -c%s "$OUT") 字节)"
+else
+	echo "[oes-hdr-ocl-tm] 失败 rc=$RC"
+	exit $RC
+fi

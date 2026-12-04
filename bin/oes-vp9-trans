@@ -1,0 +1,86 @@
+#!/bin/bash
+# oes-vp9-trans —— VP9 裸流硬解转码（A311D / G12B 的 amvdec_vp9 硬核）
+#
+# 用法:
+#   oes-vp9-trans [-o 输出.mp4] [-r 帧率] [-b 码率] [-c 编码器] [-p] 输入.ivf
+#     -o  输出文件（默认 输入名.hevc.mp4）
+#     -r  输入帧率（默认 30，IVF 头也带）
+#     -b  视频码率（默认 4000k）
+#     -c  编码器（默认 hevc_v4l2m2m，可换 h264_v4l2m2m / libx265）
+#     -p  只探测不转码（打印分辨率/帧数）
+#
+# 依赖: vp9dec（VP9 硬解，源码 oes_vp9_dec4.c）+ amvdec_vp9_v4l 模块
+#       + amvdec_ports 参数 vp9_need_prefix=1（vpu-load.sh 已固化）
+#       + 当前 video_ucode.bin（v5.9.23 混合包即可）
+set -u
+DEC=${OES_VP9DEC:-/usr/local/oes-hwaccel/vp9/oes-vp9-dec}
+[ -x "$DEC" ] || DEC=/usr/local/oes-hwaccel/test/vp9dec4
+FPS=30
+BR=4000k
+ENC=hevc_v4l2m2m
+OUT=""
+PROBE_ONLY=0
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+while getopts "o:r:b:c:ph" a; do
+  case $a in
+    o) OUT=$OPTARG ;;
+    r) FPS=$OPTARG ;;
+    b) BR=$OPTARG ;;
+    c) ENC=$OPTARG ;;
+    p) PROBE_ONLY=1 ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+IN=${1:-}
+[ -z "$IN" ] && usage
+[ -r "$IN" ] || { echo "读不到输入: $IN" >&2; exit 1; }
+[ -x "$DEC" ] || { echo "缺硬解程序: $DEC" >&2; exit 1; }
+
+if ! grep -q '^amvdec_vp9_v4l' /proc/modules; then
+  modprobe amvdec_vp9_v4l 2>/dev/null || true
+fi
+# vp9_need_prefix 必须在 1（否则 decinfo 恒 1920x1088、0 帧）
+P=/sys/module/amvdec_ports/parameters/vp9_need_prefix
+if [ -w "$P" ] && [ "$(cat "$P" 2>/dev/null)" != "1" ]; then
+  echo 1 > "$P" 2>/dev/null || true
+fi
+DEV=${OES_DEV:-/dev/video26}
+
+# 第一遍：探测分辨率和帧数（解码器打印 SIZE W H / IVF ... frames=N）
+PROBE=$(OES_DEV=$DEV "$DEC" "$IN" /dev/null ${OES_PROBE_FRAMES:-8} 2>&1 | grep -E '^(SIZE|IVF )')
+W=$(echo "$PROBE" | awk '/^SIZE/{print $2}')
+H=$(echo "$PROBE" | awk '/^SIZE/{print $3}')
+NF=$(echo "$PROBE" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+[ -z "${W:-}" ] && { echo "探测失败，解码器未给出分辨率；检查 vp9_need_prefix=1" >&2; exit 1; }
+
+DUR=$(awk -v n="${NF:-0}" -v f="$FPS" 'BEGIN{printf "%.2f", n/f}')
+echo "输入: $IN"
+echo "  分辨率 ${W}x${H}   帧数 ${NF:-?}   ${DUR}s @${FPS}fps"
+[ "$PROBE_ONLY" = 1 ] && exit 0
+
+[ -z "$OUT" ] && OUT="${IN%.*}.hevc.mp4"
+TMPD=$(dirname "$OUT")
+[ -d "$TMPD" ] || { echo "输出目录不存在: $TMPD" >&2; exit 1; }
+
+echo "  编码 $ENC  $BR  解码=硬解(vp9)  输出: $OUT"
+T0=$(date +%s.%N)
+OES_DEV=$DEV "$DEC" "$IN" - 2>/tmp/oes-vp9-dec.log | \
+  ffmpeg -nostdin -hide_banner -loglevel warning -y \
+    -f rawvideo -pix_fmt nv12 -s "${W}x${H}" -r "$FPS" -i - \
+    -c:v "$ENC" -b:v "$BR" -maxrate "$BR" -pix_fmt yuv420p "$OUT"
+RC=$?
+T1=$(date +%s.%N)
+GOT=$(sed -n 's/.*got=\([0-9]*\)\/.*/\1/p' /tmp/oes-vp9-dec.log | tail -1)
+[ -z "$GOT" ] && GOT=$(sed -n 's/.*结果: fed=[0-9]* got=\([0-9]*\).*/\1/p' /tmp/oes-vp9-dec.log | tail -1)
+DT=$(awk -v a="$T0" -v b="$T1" 'BEGIN{printf "%.2f", b-a}')
+if [ $RC -ne 0 ] || [ ! -s "$OUT" ]; then
+  echo "转码失败 (rc=$RC)，解码器日志: /tmp/oes-vp9-dec.log" >&2
+  tail -5 /tmp/oes-vp9-dec.log >&2
+  exit 1
+fi
+FPS_OUT=$(awk -v n="${GOT:-0}" -v t="$DT" 'BEGIN{ if(t>0) printf "%.1f", n/t; else print 0 }')
+SZ=$(du -h "$OUT" | awk '{print $1}')
+echo "完成: $GOT 帧 / ${DT}s  = ${FPS_OUT} fps   $SZ"

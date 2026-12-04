@@ -1,0 +1,4 @@
+#!/bin/sh
+# oesgpu —— OES (Amlogic A311D) GPU 入口（转 oes-gpu-c.sh）
+set -u
+exec /usr/local/oes-hwaccel/bin/oes-gpu-c.sh "$@"

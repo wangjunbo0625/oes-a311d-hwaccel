@@ -1,0 +1,308 @@
+#!/bin/sh
+# oes-hwaccel —— OES (Amlogic A311D / 飞牛 OS) 硬件加速统一 CLI
+#
+#   oes-hwaccel status      # 汇总 GPU / NPU / VPU 就绪状态（退出码 0 = 三通）
+#   oes-hwaccel doctor      # 详细体检（模块、节点、库、模型、内核参数）
+#   oes-hwaccel gpu [...]   # 转发给 oes-gpu-c.sh（verify/--apply/--uninstall）
+#   oes-hwaccel vpu [...]   # 转发给 oes-vpu.sh（--apply/--uninstall）
+#   oes-hwaccel npu         # NPU 自检（端到端推理一次）
+#   oes-hwaccel verify      # 跑全部验收探针
+set -u
+
+HWACC=/usr/local/oes-hwaccel
+NPU_LIB=$HWACC/npu/lib
+KOLIB=$HWACC/lib
+BIN=$HWACC/bin
+PROBES=$HWACC/probes
+[ -d "$PROBES" ] || PROBES="$KOLIB"
+BASE_DEC=$HWACC/vp_aml5
+VES=$HWACC/vpu/test/t8.h265
+[ -f "$VES" ] || VES=/root/vputest/t8.h265
+STATE=/var/lib/oes-hwaccel
+KVER=$(uname -r)
+GAL=/lib/modules/$KVER/updates/trim/amlogic-gx-vendor-drivers/galcore.ko
+# v5.9.13：S922X（OES Plus）无 NPU 协处理器 → NPU 各项按「不适用」呈现
+_is_s922x() { tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null | grep -qi 'amlogic,s922x'; }
+
+# —— GPU 拆成两条独立判据（v3.9.5）——
+#   为什么要拆：0701+ 镜像上厂商 mali_kbase 已接管 ffe40000.gpu，安装时**主动跳过**
+#   panfrost C 方案（避免重启后 panfrost 抢绑失败把 GPU 弄挂）。于是：
+#       界面显示（飞牛 libhwinfo 只读 mali0/gpuinfo + mpgpu/utilization）→ 就绪
+#       应用层 EGL/GLES（需要 /dev/dri/renderD128，即 panfrost 真图形栈）→ 未就绪
+#   旧版把两者合并成一条并要求 /dev/dri，导致 0701+ 上明明界面正常也报「未就绪」。
+#   现在分开报，各自用各自的判据，如实呈现。
+gpu_stack() {   # ★ v6.2.0：先判「谁在管 GPU」，再看各自的口径
+    if [ -e /dev/dri/renderD128 ] && lsmod | grep -q '^panfrost '; then
+        echo panfrost
+    elif lsmod | grep -q '^mali_kbase ' || [ -c /dev/mali0 ]; then
+        echo mali
+    else
+        echo none
+    fi
+}
+gpu_ui_ok() {   # 飞牛界面显示口径
+    case "$(gpu_stack)" in
+    mali)
+        # 厂商 mali_kbase 栈：不导出 DRM 节点，飞牛界面读 mali0/gpuinfo + mpgpu/utilization。
+        # 2026-11-28 设备1/2（OES Plus）实测：libhwinfo 的 machine 结构里没有 Mali 字段，
+        # oes_gpu_verify 必然 VERDICT=HWINFO_GPU_MISSING —— 那是 panfrost 口径，此处不适用，
+        # 不能拿它判「GPU 坏了」。真正的交付口径是本包的硬件加速面板（读 mpgpu）。
+        [ -c /dev/mali0 ] || return 1
+        [ -f /sys/class/misc/mali0/device/gpuinfo ] || return 1
+        [ -e /sys/class/mpgpu/utilization ] || return 1
+        return 0 ;;
+    panfrost)
+        [ -c /dev/mali0 ] || return 1
+        [ -f /sys/class/misc/mali0/device/gpuinfo ] || return 1
+        [ -e /sys/class/mpgpu/utilization ] || return 1
+        if [ -x "$KOLIB/oes_gpu_verify" ]; then
+            "$KOLIB/oes_gpu_verify" >/dev/null 2>&1 || return 1
+        fi
+        return 0 ;;
+    *) return 1 ;;
+    esac
+}
+gpu_gl_ok() {   # 应用层真实 EGL/GLES 口径（panfrost）
+    [ -e /dev/dri/renderD128 ] || return 1
+    return 0
+}
+gpu_ok() { gpu_ui_ok; }   # 三通判据沿用界面口径（界面是本包对 GPU 的交付承诺）
+npu_ok() {
+    [ -c /dev/galcore ] || return 1
+    lsmod | grep -q '^galcore ' || return 1
+    [ -f "$NPU_LIB/libnnsdk.so" ] || return 1
+    return 0
+}
+# —— VPU：厂商栈全格式硬解（oes_codec_io + vpu + amvdec_* + bridge3），非主线 meson-vdec ——
+#   节点名 aml-vcodec-dec / ID_PATH=platform-vcodec-dec，卡名 platform:amlogic
+#   v3.9.1：判据从「仅 HEVC」扩到「HEVC + H.264 + 至少一个其它格式」，
+#   并要求全格式名字桥接（bridge3 或旧 bridge）在线。
+vpu_node() {
+    for _vv in /sys/class/video4linux/*/; do
+        _vn=$(cat "$_vv/name" 2>/dev/null)
+        [ "$_vn" = "aml-vcodec-dec" ] && { echo "/dev/$(basename "$_vv")"; return 0; }
+    done
+    # 退路：按 udev ID_PATH 匹配
+    for _vd in /dev/video*; do
+        udevadm info -q property -n "$_vd" 2>/dev/null | grep -q '^ID_PATH=platform-vcodec-dec' && { echo "$_vd"; return 0; }
+    done
+    return 1
+}
+vpu_fmts() {   # 已加载的解码格式数（0..7）
+    _n=0
+    for _m in amvdec_h265_v4l amvdec_mh264_v4l amvdec_vp9_v4l amvdec_mmpeg12_v4l \
+              amvdec_mmpeg4_v4l amvdec_mavs_v4l amvdec_mmjpeg_v4l; do
+        lsmod | grep -q "^$_m " && _n=$((_n+1))
+    done
+    echo $_n
+}
+vpu_ok() {
+    # ★ v5.9.23：厂商 registers.ko 在本内核已自带 codec_io probe
+    #   （dmesg: codec_io_probe success, cpu_type=0x29），本包 oes_codec_io.ko
+    #   再 insmod 只会 Invalid parameters ⇒ 旧判据失效（误报 VPU 未就绪，
+    #   实际 AVS2/HEVC 硬解实测正常）。改判 vpu 队列是否在位。
+    lsmod | grep -q '^vpu ' || return 1
+    lsmod | grep -q '^vpu ' || return 1
+    lsmod | grep -q '^amvdec_h265_v4l ' || return 1
+    [ "$(vpu_fmts)" -ge 5 ] || return 1
+    lsmod | grep -qE '^oes_vdec_bridge3? ' || return 1
+    [ -x "$BASE_DEC" ] || return 1
+    vpu_node >/dev/null 2>&1 || return 1
+    return 0
+}
+
+case "${1:-status}" in
+status)
+    g=0; ggl=0; n=0; v=0
+    gpu_ui_ok && g=1
+    gpu_gl_ok && ggl=1
+    if _is_s922x; then n=1; else npu_ok && n=1; fi
+    vpu_ok && v=1
+    printf 'GPU(界面显示): %s\n' "$([ $g = 1 ] && echo 就绪 || echo 未就绪)"
+    _gs=$(gpu_stack)
+    if [ $ggl = 1 ]; then
+        printf 'GPU(应用层GL): 就绪  (/dev/dri 在线，panfrost 真图形栈)\n'
+    elif [ "$_gs" = mali ]; then
+        printf 'GPU(应用层GL): 不适用（厂商 mali_kbase 不导出 DRM 节点；界面/面板走 mpgpu 口径）\n'
+    else
+        printf 'GPU(应用层GL): 未就绪  (/dev/dri 缺失)\n'
+    fi
+    if _is_s922x; then
+        printf 'NPU(应用层) : 不适用（S922X 无 NPU 协处理器）\n'
+    else
+        printf 'NPU(应用层) : %s\n' "$([ $n = 1 ] && echo 就绪 || echo 未就绪)"
+    fi
+    printf 'VPU(视频硬解): %s  (%s/7 格式)\n' "$([ $v = 1 ] && echo 就绪 || echo 未就绪)" "$(vpu_fmts)"
+    [ $g = 1 ] && [ $n = 1 ] && [ $v = 1 ] && exit 0
+    exit 3;;
+doctor)
+    echo "===================== OES 硬件加速 · 体检 ====================="
+    echo "内核            : $KVER  ($(uname -m))"
+    echo "设备            : $(tr '\0' ' ' < /proc/device-tree/model 2>/dev/null)"
+    echo
+    echo "---- GPU（$( [ "$(gpu_stack)" = mali ] && echo '厂商栈：mali_kbase + mpgpu 口径' || echo 'C 方案：panfrost 真图形栈 + faux mali0 供飞牛界面' )）----"
+    echo "  GPU 栈        : $(gpu_stack)"
+    echo "  驱动绑定      : $(basename "$(readlink -f /sys/bus/platform/devices/ffe40000.gpu/driver 2>/dev/null)" 2>/dev/null || echo 未绑定)"
+    echo "  已加载模块    : $(lsmod | awk '$1 ~ /^(panfrost|oes_faux_mali|mali_kbase)$/ {printf "%s(%s) ", $1, $2}')"
+    echo "  /dev/mali0    : $([ -c /dev/mali0 ] && echo 存在 || echo 缺失)"
+    echo "  gpuinfo       : $(cat /sys/class/misc/mali0/device/gpuinfo 2>/dev/null || echo 缺失)"
+    echo "  mpgpu/util    : $(cat /sys/class/mpgpu/utilization 2>/dev/null || echo 缺失)"
+    echo "  /dev/dri      : $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+    if [ "$(gpu_stack)" = mali ]; then
+        echo "  GPU IRQ       : $(grep -ciE 'GPU|MMU|JOB' /proc/interrupts 2>/dev/null) 个（厂商中断名大写 GPU/MMU/JOB）"
+    else
+        echo "  GPU IRQ       : $(grep -c panfrost /proc/interrupts 2>/dev/null) 个"
+    fi
+    echo
+    if _is_s922x; then
+        echo "---- NPU：不适用（S922X 无 NPU 协处理器，本包未部署 NPU 组件）----"
+        echo
+    else
+    echo "---- NPU（Vivante VIP，mmu=0 + powerManagement=0）----"
+    echo "  模块文件      : $GAL"
+    echo "                : $([ -f "$GAL" ] && stat -c'%s 字节' "$GAL" 2>/dev/null || echo 缺失) $([ -f "$GAL" ] && md5sum "$GAL" | cut -d' ' -f1)"
+    echo "  已加载        : $(lsmod | awk '$1=="galcore"{printf "size=%s refcnt=%s", $2, $3}')"
+    echo "  /dev/galcore  : $([ -c /dev/galcore ] && echo 存在 || echo 缺失)"
+    echo "  mmu           : $(cat /sys/module/galcore/parameters/mmu 2>/dev/null)"
+    echo "  powerMgmt     : $(cat /sys/module/galcore/parameters/powerManagement 2>/dev/null)"
+    echo "  内核参数文件  : /etc/modprobe.d/zz-oes-npu-sram.conf $([ -f /etc/modprobe.d/zz-oes-npu-sram.conf ] && echo 已装 || echo 缺失)"
+    echo "  用户态库      : $NPU_LIB ($(ls "$NPU_LIB"/*.so 2>/dev/null | wc -l) 个)"
+    echo "  模型          : $(ls "$STATE" 2>/dev/null | tr '\n' ' ')"
+    echo
+    fi
+    echo "---- VPU（厂商栈全格式硬解：oes_codec_io + vpu + amvdec_* + bridge3）----"
+    echo "  已加载        : $(lsmod | awk '$1 ~ /^(oes_codec_io|vpu|amvdec_[a-z0-9_]*_v4l|oes_vdec_bridge[0-9]*|encoder_common)$/ {printf "%s(%s) ", $1, $2}')"
+    echo "  解码格式      : $(vpu_fmts)/7  （H.264/HEVC/VP9/MPEG-1-2/MPEG-4/AVS/MJPEG）"
+    echo "  名字桥接      : $(lsmod | grep -q '^oes_vdec_bridge3 ' && echo 'bridge3（全格式 22 名）' || (lsmod | grep -q '^oes_vdec_bridge ' && echo 'bridge（仅 HEVC）' || echo 缺失))"
+    echo "  解码节点      : $(vpu_node 2>/dev/null || echo 缺失)"
+    _vnode=$(vpu_node 2>/dev/null)
+    echo "  节点名/id     : $(cat "/sys/class/video4linux/$(basename "${_vnode:-video0}")/name" 2>/dev/null || echo -) / platform-vcodec-dec"
+    echo "  m2m 多平面    : $(cat /sys/module/amvdec_ports/parameters/multiplanar 2>/dev/null || echo 缺失)  (Y=4K/1080p 硬解可用)"
+    echo "  解码器        : $BASE_DEC $([ -x "$BASE_DEC" ] && echo 存在 || echo 缺失)"
+    echo "  测试码流      : $VES $([ -f "$VES" ] && stat -c'%s 字节' "$VES" 2>/dev/null || echo 缺失)"
+    echo "  开机自启      : $(systemctl is-enabled oes-vpu-dec.service 2>/dev/null || echo 无) / $(systemctl is-active oes-vpu-dec.service 2>/dev/null || echo -)"
+    echo "  加载脚本      : $HWACC/vpu-load.sh $([ -x "$HWACC/vpu-load.sh" ] && echo 存在 || echo 缺失)"
+    echo "  中断线        : $(awk '/vdec|esparser|amvdec/{print $1, $NF}' /proc/interrupts 2>/dev/null | tr '\n' ' ')"
+    echo
+    echo "---- VPU 修复层（v3.9.1）----"
+    echo "  VC-1 canvas   : $(lsmod | grep -qw oes_vc1_cavfix && echo 修复在线 || echo 未加载)  ($HWACC/cavfix/oes_vc1_cavfix.ko)"
+    echo "  VC-1 service  : $(systemctl is-enabled oes-cavfix.service 2>/dev/null || echo 无) / $(systemctl is-active oes-cavfix.service 2>/dev/null || echo -)"
+    echo "  mediasrv 契约 : $KOLIB/oes_vdec_fix.so $([ -f "$KOLIB/oes_vdec_fix.so" ] && echo 存在 || echo 缺失)"
+    echo "  mediasrv dropin: $([ -f /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf ] && echo 已装 || echo 缺失)"
+    echo "  CMA 守护      : $(systemctl is-active oes-cma-guard.timer 2>/dev/null || echo -)  $([ -f "$HWACC/cma-guard.sh" ] && sh "$HWACC/cma-guard.sh" status 2>/dev/null | tr '\n' ' ')"
+    echo
+    echo "---- 结论 ----"
+    _gs=$(gpu_stack)
+    if gpu_ui_ok; then
+        if [ "$_gs" = mali ]; then
+            echo "  GPU(界面显示): 就绪（厂商 mali_kbase，面板读 mpgpu 真实占用）"
+        else
+            echo "  GPU(界面显示): 就绪"
+        fi
+    else
+        echo "  GPU(界面显示): 未就绪"
+    fi
+    if gpu_gl_ok; then
+        echo "  GPU(应用层GL): 就绪"
+    elif [ "$_gs" = mali ]; then
+        echo "  GPU(应用层GL): 不适用（厂商 mali_kbase 无 DRM 节点，本包不切 panfrost）"
+    else
+        echo "  GPU(应用层GL): 未就绪  （/dev/dri 缺失）"
+    fi
+    if _is_s922x; then echo "  NPU: 不适用（S922X 无 NPU 协处理器）"; else npu_ok && echo "  NPU: 就绪" || echo "  NPU: 未就绪"; fi
+    vpu_ok && echo "  VPU: 就绪" || echo "  VPU: 未就绪"
+    ;;
+gpu)   shift; exec "$BIN/oes-gpu-c.sh" "$@";;
+vpu)   shift; exec "$BIN/oes-vpu.sh" "$@";;
+npu)   if _is_s922x; then echo "S922X 无 NPU 协处理器，本命令不适用"; exit 3; else exec "$BIN/oes-npu-verify"; fi;;
+
+# ---- v5.8.1：HDR 片源峰值校准（OES_HDR_PEAK）----
+#   oes-hwaccel hdr-peak          查看当前设置
+#   oes-hwaccel hdr-peak 1000     设峰值 1000 nits（就近选预设表）
+#   oes-hwaccel hdr-peak off      关闭（回到内置表）
+hdr-peak)
+    CFG=$HWACC/etc/hdr-peak
+    D1=/etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf
+    D2=/etc/systemd/system/oes-venc-enc.service.d/mid.conf
+    if [ $# -le 1 ]; then
+        printf '当前配置: '
+        if [ -f "$CFG" ]; then cat "$CFG"; else echo "未设置（用内置表）"; fi
+        grep -h '^Environment=OES_HDR_PEAK=' "$D1" "$D2" 2>/dev/null | sed 's/^/drop-in: /'
+        echo "用法: oes-hwaccel hdr-peak <400|600|1000|2000|4000|任意nits|off>"
+        exit 0
+    fi
+    [ "$(id -u)" = 0 ] || { echo "需要 root（sudo oes-hwaccel hdr-peak ...）"; exit 1; }
+    if [ "$2" = "off" ]; then
+        rm -f "$CFG"
+        sed -i '/^Environment=OES_HDR_PEAK=/d' "$D1" "$D2" 2>/dev/null
+        systemctl daemon-reload 2>/dev/null
+        systemctl restart mediasrv 2>/dev/null; systemctl restart oes-venc-enc 2>/dev/null
+        echo "已关闭峰值校准（mediasrv/venc 已重启，回到内置表）"
+        exit 0
+    fi
+    _n=$(printf '%s' "$2" | tr -cd '0-9')
+    case "${#_n}" in 3|4|5) ;; *) echo "峰值应为 100~99999 之间的 nits 数字"; exit 1;; esac
+    mkdir -p "$HWACC/etc"
+    printf '%s\n' "$_n" > "$CFG"
+    for _df in "$D1" "$D2"; do
+        [ -f "$_df" ] || continue
+        grep -q '^Environment=OES_HDR_PEAK=' "$_df" \
+            && sed -i "s/^Environment=OES_HDR_PEAK=.*/Environment=OES_HDR_PEAK=$_n/" "$_df" \
+            || printf 'Environment=OES_HDR_PEAK=%s\n' "$_n" >> "$_df"
+    done
+    systemctl daemon-reload 2>/dev/null
+    systemctl restart mediasrv 2>/dev/null; systemctl restart oes-venc-enc 2>/dev/null
+    echo "已设 OES_HDR_PEAK=$_n（就近选 $HWACC/lut/ 预设表；mediasrv/venc 已重启生效）"
+    exit 0;;
+
+album)
+    A=/usr/trim/lib/ai_manager/com.trim.face_det/cp311/lib
+    echo "===== 飞牛相册人脸检测后端 ====="
+    if [ ! -d "$A" ]; then
+        echo "  本机未安装飞牛相册（$A 不存在）"
+        echo "  NPU 运行时对普通程序/容器依然可用：/usr/local/oes-hwaccel/npu/"
+    elif [ -f "$A/insight.py" ]; then
+        echo "  当前后端: NPU（自写 lib/insight.py，Det 走 face_detect_88.nb）"
+        echo "  原实现备份: $A/insight_orig_pkg/insight.cpython-311-aarch64-linux-gnu.so"
+        echo "  回滚命令: /usr/local/oes-hwaccel/npu/npu-album-rollback.sh"
+    else
+        echo "  当前后端: 原厂（ONNXRuntime CPU，较慢）"
+    fi
+    [ -f /var/log/oes-npu-album.log ] && { echo "  最近启用痕迹:"; tail -5 /var/log/oes-npu-album.log | sed 's/^/    /'; }
+    echo "  服务日志: /usr/trim/logs/ai_manager/com.trim.face_det/stdout.log"
+    ;;
+verify)
+    if [ "$(gpu_stack)" = mali ]; then
+        echo "===== GPU（厂商 mali_kbase 栈）====="
+        echo "  /dev/mali0 : $([ -c /dev/mali0 ] && echo 存在 || echo 缺失)"
+        echo "  gpuinfo    : $(cat /sys/class/misc/mali0/device/gpuinfo 2>/dev/null || echo 缺失)"
+        echo "  mpgpu/util : $(cat /sys/class/mpgpu/utilization 2>/dev/null || echo 缺失)"
+        echo "  面板口径   : $([ -e /sys/class/mpgpu/utilization ] && echo '就绪（资源管理 GPU 环读 mpgpu 真实占用）' || echo '缺失')"
+        echo "  说明       : 飞牛 libhwinfo 在本机型不含 Mali 字段，panfrost 口径的 oes_gpu_verify 不适用（跳过）"
+        echo
+        echo "===== GPU 真实渲染（EGL/GLES）：不适用（厂商栈不导出 /dev/dri）====="
+    else
+        echo "===== GPU 界面判据（直连飞牛 libhwinfo）====="
+        [ -x "$KOLIB/oes_gpu_verify" ] && "$KOLIB/oes_gpu_verify" || echo "(缺 oes_gpu_verify)"
+        echo
+        echo "===== GPU 真实渲染（EGL/GLES）====="
+        [ -x "$KOLIB/gl_render_probe" ] && EGL_PLATFORM=gbm "$KOLIB/gl_render_probe" || echo "(缺 gl_render_probe)"
+    fi
+    echo
+    if _is_s922x; then
+        echo "===== NPU 端到端推理：不适用（S922X 无 NPU 协处理器）====="
+    else
+        echo "===== NPU 端到端推理 ====="
+        "$BIN/oes-npu-verify"
+    fi
+    echo
+    echo "===== VPU 端到端硬解（厂商栈 vp_aml5 + t8.h265 HEVC）====="
+    echo "  解码节点: $(vpu_node 2>/dev/null || echo 缺失)   客户机: $BASE_DEC"
+    if [ -x "$PROBES/oes-vpu-verify.sh" ]; then
+        sh "$PROBES/oes-vpu-verify.sh"
+    else
+        echo "(缺 oes-vpu-verify.sh)"
+    fi
+    ;;
+*) echo "用法: oes-hwaccel {status|doctor|gpu|vpu|npu|album|verify|hdr-peak}"; exit 1;;
+esac

@@ -1,0 +1,248 @@
+#!/bin/bash
+# ============================================================================
+# oes-transcode —— OES / Amlogic A311D 硬件加速转码（v5.6.0「三段并行流水线」）
+# ----------------------------------------------------------------------------
+# 与旧链的区别：旧链是「解码 → 滤镜 → 色调映射 → 编码」一路串行（每帧 62.76ms）；
+# 本工具把它们切成三段、各自独立进程 + 管道并行：
+#
+#   [解码 ffmpeg] --NV21 4K--> [中段 oes-transcode-mid] --NV12 目标尺寸--> [编码 ffmpeg]
+#     V4L2 M2M 硬解             CPU 2x2 降采样 + Mali GPU 色调映射          V4L2 M2M 硬编
+#        ~14 ms/帧                      ~27 ms/帧                          ~28 ms/帧
+#
+#   实测（4K HEVC Main10 20s → 1080p H.264，252 帧）：
+#     旧串行链 60.4 ms/帧 / 15.2 s    →    本流水线 43.4 ms/帧 / 10.9 s（干净态）
+#
+# ★★ 可靠性关键：解码器 `-num_capture_buffers` 必须压到 8
+#   默认 20 会让解码器一次占住 20×12.44MB ≈ 249MB CMA，把 CMA 切碎，
+#   导致编码器 amvenc_avc 申请大块连续缓冲偶发失败：
+#     dmesg: CMA failed to allocate dma buffer for amvenc_avc
+#     ffmpeg: capture driver encode error  ⇒ 产物只有 262 字节（纯 mp4 头）
+#   实测（严格交替对照）：dcap=20 失败 5/6；dcap=8 成功 6/6，且连续 14/14、16/16、30 轮零失败。
+#   dcap=6 更稳但更慢（解码流水线深度不足），8 是甜点。
+#
+# 用法:  oes-transcode [选项] <输入> <输出>
+# ============================================================================
+set -o pipefail
+
+PREFIX=${OES_PREFIX:-/usr/local/oes-hwaccel}
+LIB=$PREFIX/lib
+MID=$PREFIX/bin/oes-transcode-mid
+FFMPEG=${OES_FFMPEG:-ffmpeg}
+FFPROBE=${OES_FFPROBE:-ffprobe}
+
+DEC_CAP=${OES_TRANSCODE_DEC_CAP:-8}      # ★ CMA 可靠性关键，见文件头
+MID_MODE=${OES_TRANSCODE_MID_MODE:-split}
+CODEC_V=${OES_TRANSCODE_VCODEC:-h264_v4l2m2m}
+BITRATE=${OES_TRANSCODE_BITRATE:-}       # 空=用编码器默认
+RETRY=${OES_TRANSCODE_RETRY:-2}
+QUIET=0
+STATS=0
+SUBMIT=0
+SIZE=""
+
+die() { echo "oes-transcode: $*" >&2; exit 1; }
+
+usage() {
+    cat >&2 <<'EOF'
+用法: oes-transcode [选项] <输入> <输出>
+
+选项:
+  -s, --size WxH        输出尺寸（默认 1920x1080；源若为 4K 取一半）
+  -c, --dec-capture N   解码器 capture 缓冲数（默认 8，★ CMA 可靠性关键）
+  -m, --mid-mode M      split(默认/最快) | tmonly | gpu1
+  -b, --bitrate RATE    视频码率，如 6M（默认交给编码器）
+  -r, --retry N         失败自动重试次数（默认 2，共尝试 N+1 次）
+  -j, --stats           打印分段耗时与流水线吞吐
+      --submit          不立即转码，而是把任务投递给常驻队列 oes-transcoded
+  -q, --quiet           只输出错误
+  -h, --help            显示本帮助
+
+环境变量:
+  OES_TRANSCODE_DEC_CAP   同 -c
+  OES_TRANSCODE_MID_MODE  同 -m
+  OES_TRANSCODE_BITRATE   同 -b
+  OES_TRANSCODE_RETRY     同 -r
+  OES_FFMPEG / OES_FFPROBE 指定 ffmpeg/ffprobe 路径
+
+例:
+  oes-transcode -s 1920x1080 -j 4k_hdr.mp4 out1080.mp4
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s|--size)         SIZE="$2"; shift 2 ;;
+        -c|--dec-capture)  DEC_CAP="$2"; shift 2 ;;
+        -m|--mid-mode)     MID_MODE="$2"; shift 2 ;;
+        -b|--bitrate)      BITRATE="$2"; shift 2 ;;
+        -r|--retry)        RETRY="$2"; shift 2 ;;
+        -j|--stats)        STATS=1; shift ;;
+        --submit|submit)   SUBMIT=1; shift ;;
+        -q|--quiet)        QUIET=1; shift ;;
+        -h|--help)         usage; exit 0 ;;
+        --)                shift; break ;;
+        -*)                die "未知选项 $1（用 -h 查看帮助）" ;;
+        *)                 break ;;
+    esac
+done
+
+IN="$1"; OUT="$2"
+[ -n "$IN" ]  || { usage; exit 1; }
+[ -n "$OUT" ] || { usage; exit 1; }
+[ -f "$IN" ]  || die "输入文件不存在: $IN"
+
+# ---------- 投递到常驻队列 ----------
+if [ "$SUBMIT" = 1 ]; then
+    SPOOL=${OES_TRANSCODE_SPOOL:-/var/spool/oes-transcode}
+    mkdir -p "$SPOOL/queue" 2>/dev/null || die "无法创建队列目录 $SPOOL/queue（需要 root？）"
+    job="$SPOOL/queue/$(date +%s%N)-$$.job"
+    {
+        printf 'input=%s\n'       "$IN"
+        printf 'output=%s\n'      "$OUT"
+        [ -n "$SIZE" ]      && printf 'size=%s\n'        "$SIZE"
+        [ -n "$MID_MODE" ]  && printf 'mid_mode=%s\n'    "$MID_MODE"
+        [ -n "$BITRATE" ]   && printf 'bitrate=%s\n'     "$BITRATE"
+        printf 'dec_capture=%s\n' "$DEC_CAP"
+    } > "$job" || die "写入任务文件失败"
+    echo "已投递: $(basename "$job")  →  $SPOOL/queue"
+    echo "  观察:  tail -f /var/log/oes-transcoded.log"
+    exit 0
+fi
+
+[ -x "$MID" ] || die "缺少中段程序: $MID"
+[ -f "$LIB/oes_hdr_fix.so" ] || die "缺少 $LIB/oes_hdr_fix.so（请先安装硬件加速包）"
+[ -f "$LIB/oes_vdec_fix.so" ] || die "缺少 $LIB/oes_vdec_fix.so"
+command -v "$FFMPEG" >/dev/null 2>&1 || die "找不到 ffmpeg"
+
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
+
+# ---------- 探测源信息 ----------
+probe=$( "$FFPROBE" -v error -select_streams v:0 \
+         -show_entries stream=width,height,avg_frame_rate,codec_name,pix_fmt \
+         -of default=nw=1:nk=0 "$IN" 2>/dev/null )
+pw=$( echo "$probe" | awk -F= '/^width=/{print $2}' )
+ph=$( echo "$probe" | awk -F= '/^height=/{print $2}' )
+pcodec=$( echo "$probe" | awk -F= '/^codec_name=/{print $2}' )
+pfps=$( echo "$probe" | awk -F= '/^avg_frame_rate=/{print $2}' )
+SRC_DUR=$( "$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$IN" 2>/dev/null )
+[ -n "$pw" ] && [ -n "$ph" ] || die "无法探测输入视频尺寸: $IN"
+
+# ---------- 解码器按源格式自动选择（v5.9.18）----------
+# ★ 修复：v5.9.17 及更早把解码器写死 -c:v hevc_v4l2m2m，H.264 源硬解转码必然失败
+#   （ffmpeg 用 hevc 解码器解 h264 直接报错退出，重试多次也一样）。
+#   现在按 pcodec 探测结果选；可用 OES_TRANSCODE_DECODER=xxx 手动覆盖。
+# OES_PATCHED_DEC
+DEC=${OES_TRANSCODE_DECODER:-auto}
+if [ "$DEC" = auto ]; then
+    case "$pcodec" in
+        h264|avc|h264_v4l2m2m) DEC=h264_v4l2m2m ;;
+        hevc|h265|hevc_v4l2m2m) DEC=hevc_v4l2m2m ;;
+        vp8)                  DEC=vp8_v4l2m2m ;;
+        vp9)                  DEC=vp9_v4l2m2m ;;
+        mpeg2video|mpeg2)     DEC=mpeg2_v4l2m2m ;;
+        *)                    DEC=hevc_v4l2m2m ;;
+    esac
+fi
+# OES_PATCHED_DEC_END
+
+# 输出尺寸
+if [ -n "$SIZE" ]; then
+    ow=${SIZE%x*}; oh=${SIZE#*x}
+else
+    if [ "$ph" -ge 2000 ]; then ow=$((pw/2)); oh=$((ph/2)); else ow=$pw; oh=$ph; fi
+fi
+# 保证偶数
+ow=$((ow/2*2)); oh=$((oh/2*2))
+[ "$ow" -ge 2 ] && [ "$oh" -ge 2 ] || die "非法输出尺寸 ${ow}x${oh}"
+
+# 帧率（用于 rawvideo 段对齐时间基）
+if [ -n "$pfps" ] && [ "$pfps" != "0/0" ]; then
+    FPS=$(awk -v f="$pfps" 'BEGIN{split(f,a,"/"); printf "%s", (a[2]>0)? a[1]/a[2] : 25}')
+else
+    FPS=25
+fi
+
+[ "$MID_MODE" = split ] || [ "$MID_MODE" = tmonly ] || [ "$MID_MODE" = gpu1 ] || \
+    die "--mid-mode 只接受 split|tmonly|gpu1（收到 $MID_MODE）"
+
+say "oes-transcode: ${pw}x${ph} $pcodec → ${ow}x${oh} $CODEC_V (dec=$DEC)"
+say "  解码 capture=$DEC_CAP  中段=$MID_MODE  帧率=$FPS  重试=$RETRY"
+
+# 中段是否要处理 4K 输入：tmonly 表示输入已是目标尺寸（本工具不用，保留接口）
+mid_in_w=$pw; mid_in_h=$ph
+
+PRELOAD="$LIB/oes_vdec_fix.so:$LIB/oes_avfix.so"
+[ -f "$LIB/oes_avfix.so" ] || PRELOAD="$LIB/oes_vdec_fix.so"
+
+bitopt=""
+[ -n "$BITRATE" ] && bitopt="-b:v $BITRATE"
+
+# ---------- 一次尝试 ----------
+attempt() {
+    local TMPLOG=$(mktemp -t oestc.XXXXXX) || return 1
+    local D0=$(date +%s%N)
+    env LD_PRELOAD="$PRELOAD" timeout "${OES_TRANSCODE_TIMEOUT:-1800}" \
+        "$FFMPEG" -hide_banner -loglevel error \
+        -num_capture_buffers "$DEC_CAP" -c:v "$DEC" -i "$IN" -an \
+        -f rawvideo -pix_fmt nv21 - 2>>"$TMPLOG" \
+      | env OES_HDR_GPUSCALE=1 "$MID" "--$MID_MODE" "$mid_in_w" "$mid_in_h" "$ow" "$oh" 2>>"$TMPLOG" \
+      | env LD_PRELOAD="$PRELOAD" timeout "${OES_TRANSCODE_TIMEOUT:-1800}" \
+          "$FFMPEG" -hide_banner -loglevel error \
+          -f rawvideo -pix_fmt nv12 -s "${ow}x${oh}" -r "$FPS" -i - \
+          $bitopt -c:v "$CODEC_V" -fps_mode passthrough -y "$OUT" 2>>"$TMPLOG"
+    local rc=$?
+    local D1=$(date +%s%N)
+    LAST_MS=$(( (D1-D0)/1000000 ))
+    LAST_LOG="$TMPLOG"
+    return $rc
+}
+
+# ---------- 带重试主循环 ----------
+n=0; ok=0
+while [ $n -le "$RETRY" ]; do
+    LAST_MS=0; LAST_LOG=""
+    attempt
+    rc=$?
+    sz=0
+    [ -f "$OUT" ] && sz=$(stat -c%s "$OUT" 2>/dev/null || echo 0)
+    # ★ 产物有效性：不只看「有帧」，还要看**时长是否够**
+    #   （解码段偶发 SIGABRT / 编码段偶发 capture error 都会让流水线提前收尾，
+    #     产物落在磁盘上却是合法的 mp4 —— 只看帧数>0 会把截断当成功放过去）
+    outdur=$( "$FFPROBE" -v error -show_entries format=duration -of csv=p=0 "$OUT" 2>/dev/null )
+    good=0
+    if [ "$rc" = 0 ] && [ "${sz:-0}" -gt 4096 ] && [ -n "$outdur" ]; then
+        good=$(awk -v a="$outdur" -v b="${SRC_DUR:-0}" \
+               'BEGIN{ if (b>0) print (a >= b*0.98) ? 1 : 0; else print (a>0)?1:0 }')
+    fi
+    if [ "$good" = 1 ]; then
+        ok=1
+        if [ "$STATS" = 1 ]; then
+            frames=$( "$FFPROBE" -v error -select_streams v:0 -count_frames \
+                      -show_entries stream=nb_read_frames -of csv=p=0 "$OUT" 2>/dev/null )
+            awk -v m="$LAST_MS" -v f="${frames:-0}" 'BEGIN{
+                printf "  ★ 端到端 %.2f s   %s 帧   %.2f ms/帧   %.1f fps\n",
+                       m/1000, f, (f>0? m/f:0), (m>0? f*1000/m:0) }'
+        fi
+        break
+    fi
+    n=$((n+1))
+    if [ $n -le "$RETRY" ]; then
+        say "  第 $n 次尝试失败（rc=$rc, 产物 ${sz}B, 时长 ${outdur:-0}s/${SRC_DUR:-0}s），重试…"
+        grep -iE 'error|fail|denied' "$LAST_LOG" 2>/dev/null | tail -3 | sed 's/^/    /' >&2
+        rm -f "$OUT"; sleep 1
+    fi
+done
+
+if [ "$ok" != 1 ]; then
+    echo "oes-transcode: 转码失败（已尝试 $((RETRY+1)) 次）" >&2
+    [ -n "$LAST_LOG" ] && grep -iE 'error|fail|no space|cannot' "$LAST_LOG" 2>/dev/null | tail -8 | sed 's/^/  /' >&2
+    [ -n "$LAST_LOG" ] && rm -f "$LAST_LOG"
+    exit 1
+fi
+
+if [ "$STATS" = 1 ]; then
+    grep -E '\[mid\] ★' "$LAST_LOG" 2>/dev/null | sed 's/^/  /'
+fi
+[ -n "$LAST_LOG" ] && rm -f "$LAST_LOG"
+say "  ✓ $OUT  ($(du -h "$OUT" 2>/dev/null | cut -f1))"
+exit 0

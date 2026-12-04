@@ -1,0 +1,13 @@
+[Unit]
+Description=OES NPU real-load for fnOS panel (galcore/load 真实化)
+Documentation=local:oes-npu-realload.py
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/oes-hwaccel/npu/oes-npu-realload.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
