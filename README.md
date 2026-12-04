@@ -145,7 +145,46 @@ ffprobe /tmp/t.hevc
 本项目会修改系统内核模块、设备树与系统服务，**存在导致设备无法启动的风险**。所有改动请先在
 可恢复的设备上验证，并自行备份 `/boot` 与 `/lib/modules`。作者不对任何数据丢失或设备损坏负责。
 
-## 八、许可证
+## 八、接手开发
+
+本仓库是**源码与方法**，不是可安装的发行包。要动手，先读这三份：
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/BUILD.md`](docs/BUILD.md) | 从源码到 fpk 的完整链路：载荷结构、manifest 规则、编译、打包、验证 |
+| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 踩坑清单。**动手前先读**，尤其是「测试方法」那一节 |
+| [`docs/VERSIONS.md`](docs/VERSIONS.md) | 版本史、能力边界、已知未解决问题 |
+
+`packaging/` 下有一份真实可用的 `manifest` 和参数化打包脚本 `pack.sh`。
+
+### 本仓库**不包含**的东西
+
+- 厂商固件（`monet.bin` 等）、NPU 模型、闭源用户态库
+- Vivante gcHAL 6.4.6.2.5.3.2 原始源码（补丁需作用于该版本源码）
+- 编译产物：`*.ko`、`app.tgz`、`*.fpk`
+- 少数按内核对齐的桥梁模块源码
+
+缺这些不影响阅读，但要**打出可安装的包，必须自行补齐**。
+
+### 最小上手路径
+
+```bash
+# 1. 在目标设备上编译（原生编译，不是交叉编译）
+sudo apt install build-essential linux-headers-$(uname -r)
+cd enc && make
+
+# 2. 校验 manifest（只读，不改文件）
+DRY=1 BASE=/path/to/payload bash packaging/pack.sh
+
+# 3. 打包
+BASE=/path/to/payload OUT=/path/to/output bash packaging/pack.sh
+
+# 4. 应用中心 → 手动安装 → 选 fpk
+# 5. 验证
+sudo ./probes/oes-vpu-verify.sh
+```
+
+## 九、许可证
 
 - 本项目自研代码：**GPL-2.0**（内核模块必须与内核许可兼容）
 - `patches/` 下的补丁作用于 Vivante galcore（GPL-2.0），遵循上游许可
