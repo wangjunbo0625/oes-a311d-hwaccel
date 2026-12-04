@@ -172,7 +172,7 @@ BIN="$BASE/bin"
 STATE=/var/lib/oes-hwaccel
 SYSBIN=/usr/local/bin
 
-# ===== v5.9.39 新增：解包目录整体迁到数据盘（朋友机器自动腾空间）=====
+# ===== v5.9.39 新增：解包目录整体迁到数据盘（其他用户机器自动腾空间）=====
 # 【为什么必须在这里】appcenter 把 app.tgz 解到 $T（根分区）要占约 1.3G；安装
 #   过程中又会把 ocl/npu/kos 再复制一份到 $BASE（约 979M）。旧版等到流程末尾
 #   §5.7 才搬迁，峰值 2.3G —— 根分区稍紧就会把微码/单元写成 0 字节。
@@ -463,7 +463,7 @@ _stop_users() {
 #   onethingcloud,oes / onethingcloud,oes-plus）。这种做法每遇到一款新外壳就要加一条
 #   分支，而网心云壳子远不止这几款：OES / OES Plus / OESP / 各批次 -00050000 变体、
 #   以及第三方刷了 fnOS 的同 SoC 盒子。名单法的必然结果就是「一出新型号就装不上、
-#   得等作者改包」，这与「让更多朋友用得上」是矛盾的。
+#   得等作者改包」，这与「让更多人用得上」是矛盾的。
 #
 #   v6.1.0 改为认**硬件能力**：只要 aarch64 + Amlogic g12 家族 + 有设备树就放行，
 #   装什么、不装什么由下面探测出的能力矩阵决定。新型号不需要改包 ——
@@ -651,7 +651,7 @@ if [ "$NPU_CAP" = "1" ]; then _p_npu="启用（含相册 AI）"; else _p_npu="�
 if [ "$_VPU_GO" = "1" ]; then _p_vpu="启用"; elif [ "$CAP_VPU" = "1" ]; then _p_vpu="暂停（SoC 未验证，OES_VPU_FORCE=1 可强试）"; else _p_vpu="跳过（无 VPU 硬件）"; fi
 log "[CAP] 部署策略     : NPU=$_p_npu  VPU 硬解/硬编=$_p_vpu  GPU=$CAP_GPU"
 log "[CAP] ========================================================"
-# 能力矩阵落盘：朋友回传这一个文件，就等于回传了「机型指纹」
+# 能力矩阵落盘：用户回传这一个文件，就等于回传了「机型指纹」
 if mkdir -p "$BASE/etc" 2>/dev/null; then
     {
         printf 'generated_at=%s\n' "$(date -Is 2>/dev/null || date)"
@@ -819,7 +819,7 @@ fi
 # 【为什么需要这一段】
 #   v5.9.21 只携带按 c1191 编译的一套模块，在 fnOS 1.2.0701（内核 6.18.18.c1151-trim）
 #   上会被 0.3 直接硬拦截——包是好包，只是对老系统"装不上"。
-#   为了同一份 fpk 既能装最新系统、也能装还在 0701 的朋友机器，包内 app/kos/ 下
+#   为了同一份 fpk 既能装最新系统、也能装还在 0701 的其他用户机器，包内 app/kos/ 下
 #   同时携带两套**按各自内核编译并实测通过**的模块集：
 #     kos/c1191/  ← fnOS 1.2.1010+（内核 6.18.18.c1191-trim）★ NPU 走 genpd 修复版 galcore
 #     kos/c1151/  ← fnOS 1.2.0701 （内核 6.18.18.c1151-trim）★ NPU 走原厂 Getpower_99 路径
@@ -2301,7 +2301,7 @@ if [ -f "$T/vpu/oes-hevc-load.sh" ]; then
         && log "[HEVC] 已安装 oes-hevc-load.sh"
 fi
 
-# ★ v6.2.19：安装期直接建 wave/monet.bin 软链（朋友实测反馈的真 bug）
+# ★ v6.2.19：安装期直接建 wave/monet.bin 软链（实测反馈的真 bug）
 #   包只投放 $BASE/hevc/monet.bin，而 oes_w4enc 读的是 $BASE/wave/monet.bin。
 #   v6.2.17 只在 oes-hevc-load.sh 里加了运行时自愈，但：
 #     · 安装完不重启时，vencd 可能先于脚本跑起来 ⇒ [w4enc] 固件打开失败 ⇒ -2；
@@ -3980,7 +3980,7 @@ log "[LOG] 本次安装完整日志已镜像到（重启后仍可查）：$PERSI
 #    若某次 reload 被跳过，systemctl 会一直提示 "unit file changed on disk"。
 systemctl daemon-reload 2>/dev/null || true
 
-# ② 固件软链最终校验（朋友实测反馈：包只放 hevc/monet.bin，vencd 读 wave/monet.bin）
+# ② 固件软链最终校验（实测反馈：包只放 hevc/monet.bin，vencd 读 wave/monet.bin）
 if [ -s "$BASE/hevc/monet.bin" ]; then
     mkdir -p "$BASE/wave" 2>/dev/null
     if [ ! -s "$BASE/wave/monet.bin" ]; then
@@ -4232,7 +4232,7 @@ oes_schedule_reboot() {
 # ═════════════════════════════════════════════════════════════════════════
 # ██ v5.9.18 GPU 增强段：真实利用率 + 频率开关 + 转码守护 █
 # ═════════════════════════════════════════════════════════════════════════
-# 背景（v5.9.18，参考朋友合并版并做三处修正）：
+# 背景（v5.9.18，参考用户合并版并做三处修正）：
 #  ① GPU 利用率：oes_faux_mali.ko 的 utilization_show() 恒返回 0（硬编码），
 #     面板永远显示 0%。新增 oes_mpgpu_real.ko 读 panfrost devfreq 的
 #     busy_time/total_time（与 simple_ondemand 同口径），200ms 采样 + 8s 窗
@@ -4244,7 +4244,7 @@ oes_schedule_reboot() {
 #  ④ 转码卡死守护：CMA 耗尽时 ffmpeg 僵死占内存，官方 cma-guard 只回收不清
 #     进程。**默认 DRYRUN=1 观察模式**，确认日志无误后手动关闭。
 #
-# 与朋友版的三处差异（修正）：
+# 与用户版的三处差异（修正）：
 #  A. guard 脚本漏安装（他的 if 永假）——本包显式 install 落盘；
 #  B. 增加 panfrost 在位守卫：renderD128 不在（厂商栈独占）的机器不做模块切换；
 #  C. modules-load.d 保留 faux（保证 /dev/mali0 一定存在），由 systemd 服务
@@ -4283,7 +4283,7 @@ if [ -n "$_g_dir" ] && [ -f "$_g_dir/oes_mpgpu_real.c" ]; then
             && _g_log "已备份 v5.9.17 faux 模块"
     fi
 
-    # ---- 2) 落盘全部增强载荷（含 guard 脚本，朋友版漏了这行）----
+    # ---- 2) 落盘全部增强载荷（含 guard 脚本，用户版漏了这行）----
     install -m 0644 "$_g_dir/oes_mpgpu_real.c" "$GBASE/src/" && _g_log "已安装模块源码"
     install -m 0644 "$_g_dir/oes_mpgpu_real.ko" "$GBASE/lib/" && _g_log "已安装预编译模块（8s 窗口，内核 $KVER）"
     install -m 0755 "$_g_dir/oes-mpgpu-switch.sh" "$GBASE/bin/" \
@@ -4384,7 +4384,7 @@ fi
 
 # =============================================================== 7. 本机能力 / 功能对照（v6.1.0）
 # 目的：装完不用翻几百行日志，一眼就知道「这台机器装上了什么、没装上什么、为什么」。
-# 这段同时是给朋友的「体检单」——出问题只要回传 $BASE/etc/capabilities.txt + 这段。
+# 这段同时是给用户的「体检单」——出问题只要回传 $BASE/etc/capabilities.txt + 这段。
 log "════════════════════ 本机能力 / 功能对照 ════════════════════"
 log "  机型       : ${MODEL:-未知}"
 log "  芯片家族   : ${SOC_FAM:-未知}   compatible=[$COMPAT]"
