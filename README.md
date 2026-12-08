@@ -15,7 +15,7 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 
 | 单元 | 能力 | 实现要点 |
 |---|---|---|
-| **VPU 解码** | H.264 / HEVC / AVS2 / VP9 / VC-1 硬解，4K 直解 | 复用厂商 `amvdec_*` 模块，补齐 `codec_io` 与 VC-1 canvas LUT 修复 |
+| **VPU 解码** | H.264 / HEVC / VP9 硬解，4K 直解（AVS2 / VC-1 驱动已登记、未纳入保证，见第十节） | 复用厂商 `amvdec_*` 模块，补齐 `codec_io` 与 VC-1 canvas LUT 修复 |
 | **VPU 编码** | H.264 1080p ≈48fps；HEVC 1080p（8bit） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
 | **NPU** | 相册人脸检测/识别，单次推理 5.7~5.9ms | galcore 6.4.6 在新 DT 上跑通（genpd 上电 + 解复位 + 64MB 连续池） |
 | **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
@@ -134,9 +134,10 @@ ffprobe /tmp/t.hevc
 ## 六、已知限制
 
 - **HEVC 8bit 仅冷态稳定**：连续快速建拆会话会撞上守护进程的"让路租约"，表现为下一轮 0 字节 +
-  `capture driver encode error`，等几十秒自动恢复。这是设计行为，不是故障。
+  `capture driver encode error`，等几十秒自动恢复。这是设计行为，不是故障；生产转码一律用 H.264。
 - **10bit 编码不支持**：驱动 OUTPUT 格式只到 8bit，10bit 源需走软编（libx265）。
-- **4K50 Main10 实时转码不可行**：软解上限约 16fps，低于源帧率，只能直通或离线转 1080p 8bit。
+- **4K50 Main10 实时转码不可行**：硬解本身可用（60 帧全出、PSNR 60.27 dB），但端到端转码
+  实测 60 帧耗时 5.33s（约 11fps），低于源帧率；只能直通或离线转 1080p 8bit。注意「能硬解」≠「能实时转码」。
 - **前端注入依赖具体页面结构**：fnOS 升级后 chunk 文件名与模块导出顺序会变，需重新定位锚点。
 - 本项目**不包含**任何厂商固件、微码、NPU 模型或闭源用户态库。
 
@@ -183,6 +184,94 @@ BASE=/path/to/payload OUT=/path/to/output bash packaging/pack.sh
 # 5. 验证
 sudo ./probes/oes-vpu-verify.sh
 ```
+
+## 十、硬件编解码实测清单（2026-12-08）
+
+> 本节把「芯片标称 → 驱动暴露 → 当前实现」三层拆开，用实测数据说明能力边界。
+> 与上文「已知限制」的关系：**能硬解 ≠ 能实时转码**——解码侧主流格式已用满硬件，瓶颈在编码侧与端到端链路。
+
+![硬编硬解实测清单](硬编硬解实测清单.png)
+
+### 10.1 三层对照
+
+| 层级 | 解码 | 编码 |
+|---|---|---|
+| **芯片标称**（A311D ≈ S922X，AVE-10 VPU） | H.265 Main10 / VP9 Profile2 / AVS2 **4Kx2K@60fps**；H.264 **4K@30fps**；MPEG-1/2/4、VC-1、AVS、MJPEG、**RealVideo** 1080p60 | H.264 / H.265 **1080p60**，8bit |
+| **驱动暴露** | `/dev/video26` 登记 14 种，含 AV1 / AVS3 / H266 占位 | `/dev/video0` 只登记 H264 / HEVC / MVC |
+| **当前实现**（v6.2.16） | 自检 **7/7**：H.264、HEVC、VP9、MPEG-1-2、MPEG-4、AVS、MJPEG | H.264 稳定生产；HEVC 冷态可用但不承诺 |
+
+### 10.2 解码实测矩阵
+
+| 源格式 | 硬解 | 实测证据 |
+|---|---|---|
+| H.264 8bit | ✅ 1080p / 4K30 | 4K 60 帧全部输出，解码实时 27fps |
+| H.264 High10（Hi10P） | ✅ | 与软解逐像素一致（PSNR inf） |
+| HEVC 8bit | ✅ 1080p / 4K | — |
+| **HEVC Main10（10bit）** | ✅ **1080p / 4K / 4K60** | 1080p PSNR 61.06 dB、4K PSNR 60.27 dB；4K60 端到端 60 帧 / 5.33s（约 11fps，**非实时**） |
+| VP9（含 Profile2 10bit） | ✅ | PSNR inf |
+| MPEG-1/2/4、VC-1、MJPEG、AVS/AVS2 | 驱动已登记 | 实现侧未逐项验证 |
+| AV1 | ❌ | `can't configure decoder: Invalid argument` |
+| H.266 / VVC、AVS3 | ❌ | 驱动表占位，无可用实现 |
+| RealVideo（RM/RMVB） | ❌ | 芯片支持，但 Linux v4l2 驱动无 RV 格式 |
+| ProRes / DNxHD / FFV1 等 | ❌ | 无硬件支持 |
+| 4:2:2 / 4:4:4 色度、12bit | ❌ | 解码器只输出 8bit 4:2:0 |
+
+> **10bit 输出的真相**：硬解是**降成 8bit 输出**的（驱动 CAPTURE 只有 NV12/NV21，无 P010），
+> 必须加载 `oes_vdec_fix.so`，否则 ffmpeg 请求 P010 会输出 0 帧、被误判为「不支持 10bit」。
+> 画质实测 PSNR 60 dB 以上，肉眼无差。
+
+### 10.3 编码实测矩阵
+
+| 能硬编 | 不能硬编 |
+|---|---|
+| H.264 8bit，≤ **1920×1088**，30/60fps | 任何 10bit 编码 → `-22 Invalid argument` |
+| HEVC 8bit，≤ **1920×1080**，30/60fps（冷态） | 2048×1080 / 2560×1440 / 4K → 262 字节空壳 |
+| 分辨率必须**偶数** | 奇数分辨率（1921×1081）→ 失败 |
+| 输入仅 8bit 4:2:0 | VP8 / VP9 / AV1 / MPEG-4 → 无硬件编码器 |
+
+**结论**：影视转 4K 片源时输出永远最高 1080p（HDR 映射上限也是 1080p）。
+想要 4K 或 10bit 输出只能软编，在这颗芯片上慢到不现实。
+
+### 10.4 硬件与实现的差距
+
+1. **RealVideo（RM/RMVB）—— 硬件有，驱动没接上**：芯片 AVE-10 明确支持 RealVideo 8/9/10 到 1080p60，但 Linux v4l2 驱动格式表没有 RV，只能软解。这是唯一一个芯片支持、软件栈完全没接上的格式。
+2. **VC-1 / AVS2 —— 驱动登记了，但没纳入保证**：芯片支持 AVS2 到 4K60、VC-1 到 1080p60，但实现侧 7/7 自检不含它们。
+3. **HEVC 编码会话稳定性**：对应上文「已知限制」第 1 条——冷态可用，反复建拆后需等待恢复。官方明确「HEVC 编码不作为交付能力，生产转码一律 H.264」。
+4. **HDR 没有直通**：芯片输出管道支持 HDR10 / HDR10+ / HLG，当前只用 `oes_hdr_fix.so` 做 HDR→SDR 映射且 `OES_HDR_MAX_H=1080`。
+
+**这些不是差距**：AV1 / H.266 / AVS3 驱动表只是占位、芯片无硬核（AV1 要到 S905X4 才有）；4K / 10bit 编码是芯片硬上限。软解是合理降级，不是实现漏了。
+
+### 10.5 下一步开发方向
+
+按「收益 / 可行性」排序：
+
+| 优先级 | 方向 | 现状 → 验收 |
+|---|---|---|
+| **P1** | RealVideo 硬解接入 | 芯片支持、驱动缺 RV → 确认 `amvdec` 固件含 RV 微码后接进 v4l2；1080p RMVB 能硬解 |
+| **P2** | HEVC 编码会话稳定性 | 反复建拆后失效 → 定位 `canvas_config_ex` 引用计数泄漏；连续 100 次无 WARN |
+| **P3** | AVS2 / VC-1 纳入验证 | 驱动登记未验收 → 补样本与 PSNR 比对；AVS2 4K60、VC-1 1080p60 通过并写进 7/7 自检 |
+| **P4** | HDR 直通 | 只有 HDR→SDR 且锁 1080p → 打通 P010 输出或 HDMI 层 passthrough；HDR10 原样输出 |
+
+**明确不投入硬件适配**：AV1 / H.266 硬解（无硬核，应做 SVT-AV1 软解优化）、4K / 10bit 编码（芯片硬上限，只能软编或源码直通）。
+
+### 10.6 复现命令
+
+```bash
+# 编码能力矩阵探针
+/usr/local/oes-hwaccel/bin/oes-enc-probe
+
+# VPU 安全诊断（不 STREAMON，不破坏驱动状态，可反复运行）
+/usr/local/oes-hwaccel/lib/vpu-probe-safe
+
+# 三单元就绪状态
+/usr/local/bin/oes-hwaccel status
+
+# 10bit 硬解必须带兼容层，否则请求 P010 输出 0 帧（易误判为不支持）
+LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so:/usr/local/oes-hwaccel/lib/oes_avfix.so \
+  ffmpeg -num_capture_buffers 8 -c:v hevc_v4l2m2m -i input.mkv -f null -
+```
+
+---
 
 ## 九、许可证
 
