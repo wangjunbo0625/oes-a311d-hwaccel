@@ -282,3 +282,52 @@ LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so:/usr/local/oes-hwaccel/lib
 ---
 
 **致谢**：Linux kernel、Vivante gcHAL 6.4.6、V4L2 mem2mem 框架，以及所有把踩坑记录写下来的人。
+
+
+---
+
+## 十一、fpk 交付与「GitHub 驱动」的更新提示
+
+### 11.1 当前交付包（v6.3.0，去风扇版）
+
+| 包 | 版本 | 说明 |
+|---|---|---|
+| `OES∕P-hwaccel.v6.3.0-nofan.fpk` | 6.3.0 | 硬件加速主包。**已移除风扇控制**（改用独立「OES 风扇管控」App），内置硬件全通检测面板 |
+| `oes-fanctl_v1.2.2_arm.fpk` | 1.2.2 | 风扇管控独立包，Web 桌面内嵌，不进 GitHub Releases |
+
+安装方式：飞牛应用中心 → 手动安装 → 选 fpk。装完自动重启（2~4 分钟）。
+
+**v6.3.0 变更**：
+
+- 移除旧的 `oes-fan` 65/60 内核接管：不再停用厂商 `pwm-fancontrol`，不再改写内核温控 trip。
+  风扇改由独立的「OES 风扇管控」App 在 Web 桌面里设置启停温度。
+- 内置**硬件全通检测**：飞牛桌面 →「OES/P全硬件加速」→ 打开 →「开始检测」，
+  实际跑 VPU/NPU/GPU 官方探针（约 1 分钟），按安装包能力声明逐项判定，
+  输出**脱敏** txt 报告到 `/vol1/1000/Download/OES硬件全通检测报告.txt`，可直接下载分享。
+- 修复 `cmd/main` 的 GPU 判据：以 `/dev/mali0` + `gpuinfo` + `mali_kbase` 为准，
+  兼容无 `/dev/dri/renderD128` 的 mali 内核机型，桌面图标与「打开」按钮正常显示。
+- Web 桌面内嵌打开（`/app/trim.hwaccel-a311d/panel/`），无需再开 `:9099` 端口页面。
+
+### 11.2 更新提示是怎么做的（参照 AdGuard Home）
+
+AdGuard Home 设置页底部显示「版本 v1.0.2 ⟳」，点一下圆圈箭头就能检查新版本并自动更新。
+它本身**不依赖飞牛应用中心**，机制是：
+
+1. 前端把当前版本号与 GitHub **Releases latest** 接口的 `tag_name` 比对；
+2. 有新版本就显示「有新版本」提示，并列出 Release Notes；
+3. 用户点更新 → 按当前 `GOOS/GOARCH` 选中对应平台的 release asset
+   （如 `AdGuardHome_linux_arm64.tar.gz`）→ 下载 → 校验 → 自替换 → 重启服务。
+
+对应到本项目（fnOS fpk），可行做法：
+
+- **发版**：在 GitHub Releases 上传 `OES∕P-hwaccel.vX.Y.Z-nofan.fpk` 作为 asset，
+  tag 用 `vX.Y.Z`，Release Notes 写变更；
+- **前端检测**：检测面板顶部加「版本 / ⟳ 检查更新」，
+  调 `https://api.github.com/repos/wangjunbo0625/oes-a311d-hwaccel/releases/latest`，
+  取 `tag_name` 与本机 `VERSION` 比对，有新版则提示并显示 Release Notes 链接；
+- **一键更新**：面板后端下载新 fpk 到 `/vol1/1000/Download/`，
+  校验文件大小/哈希后调用 `appcenter-cli install-fpk` 升级，或提示用户在应用中心点升级
+  （飞牛对第三方 fpk 的升级流程由应用中心接管，自动安装最稳妥的路径是走应用中心）。
+
+> 注意：`releases/latest` 对个人仓库公开可读，无需 token；
+> 但下载大于 1MB 的 asset 在国内网络可能不稳定，建议面板提供「复制链接」备用入口。
