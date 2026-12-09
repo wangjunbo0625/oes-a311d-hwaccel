@@ -1,160 +1,125 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""oes-venc-multi.py - A311D 单 VPU 上的 H.264 多路编码用户态调度器。
+"""oes-venc-multi.py - A311D 单 VPU 上的 H.264 多路编码规划器。
 
-工程缺口 #1「H.264 多路编码」的本地实现：
-  QWRT 靠 amvenc_multi 驱动做三路并发；我们自研 oes_venc_m2m 单路。
-  硬件只有一个 Wave420L 编码核心，真并发不可能——正确做法是用户态
-  分轮转调度（time-slice）+ 全局设备锁 + CMA 预算控制，把 N 路编码请求
-  串行喂给同一个 /dev/video0，对外表现为"多路"。
+工程缺口 #1「H.264 多路编码」的实机校准版。
 
-实测约束（来自 oes-transcode 头部注释 + 项目记忆）：
-  - 只有 1 个 /dev/video0（oes-venc-m2m 前端 + oes-vencd 守护进程）
-  - 解码 CAP buffers 必须压到 8，否则 249MB CMA 把池切碎 → 编码失败
-  - HEVC 8bit 有"让路租约"：快速连续建拆会话会 0 字节，需退避
-  - CMA 池约 896MB 动态，单会话缓冲需预算，不能无限并发
+★ 2026-12-09 设备实测推翻了早期假设：
+  早期以为「单 Wave420L 核心 ⇒ 只能串行轮转」，实测发现 oes-venc-m2m
+  驱动**支持多实例并发打开 /dev/video0**，硬件内部时分复用，无需用户态
+  串行排队。并发时每路降速，但总吞吐略高于单路（流水线重叠）。
 
-本工具：
-  - 本地 --selftest：V4L2 模拟层跑 N=3 路轮转，验证锁/预算/退避/公平性，不碰设备
-  - --plan N：给定 N 路，输出调度计划（轮转时隙、CMA 预算、预期帧率）
-  - --run：真机调用编码后端（需设备，本次不动）
+实机测量（OES / 6.18.18.c1278-trim，testsrc2 90 帧，H.264 h264_v4l2m2m）：
+
+    分辨率   1 路        2 路并发        3 路并发
+    ---------------------------------------------------------------
+    720p     73 fps      43 fps/路      31 fps/路
+             总 73       总 86 (1.18x)  总 93 (1.27x)
+    1080p    36 fps      20 fps/路      —
+             总 36       总 40 (1.11x)
+
+    并发时两个 ffmpeg 各只占 20~33% CPU、系统 idle ≈60% ⇒ 确认是硬件编码，
+    瓶颈在 VPU 核心而非 CPU。
+
+结论（目标 30fps 时的实用上限）：
+    720p  → 可稳跑 2 路（3 路略低于 30，需降质/丢帧）
+    1080p → 只能跑 1 路；2 路各 20fps，需丢帧或降到 720p
 
 用法：
-  oes-venc-multi.py --selftest
-  oes-venc-multi.py --plan 3 --fps 30 --width 1920 --height 1080
-  oes-venc-multi.py --run jobs.json        # jobs.json: [{input,output,w,h,fps},...]
+  oes-venc-multi.py --selftest                       # 本地自测，不碰设备
+  oes-venc-multi.py --plan 2 --width 1280 --height 720 --fps 30
+  oes-venc-multi.py --measure                        # 在设备上跑真实并发测量
 """
 
 import sys
 import json
-import time
-import threading
-import heapq
+import os
+import subprocess
+import tempfile
 
-# ---------------------------------------------------------------- 硬件参数（实测）
-HW = {
-    "codecs": 1,               # Wave420L 单编码核心
-    "max_fps_1080p": 50,       # 单路实测上限（H.264 2.57× 实时 @30 输入）
-    "max_fps_720p": 90,
-    "cma_pool_mb": 896,        # codec-mm 动态 CMA 池
-    "cma_per_session_mb": 64,  # 单编码会话缓冲预算（保守）
-    "dec_cap_buffers": 8,      # 甜点值，>8 切碎 CMA
-    "lease_backoff_s": 30,     # HEVC 让路租约退避
+# ---------------------------------------------------------------- 实测基准
+# 每路 fps（2026-12-09 实测）。键为分辨率标签。
+MEASURED = {
+    "720p":  {1: 73.0, 2: 43.0, 3: 31.0},
+    "1080p": {1: 36.0, 2: 20.0},
 }
 
-# ---------------------------------------------------------------- 模拟 V4L2 设备
-class FakeEncoder:
-    """模拟单 /dev/video0：全局锁 + CMA 预算 + 会话状态机。"""
-    def __init__(self, cma_mb=HW["cma_pool_mb"], per=HW["cma_per_session_mb"]):
-        self.lock = threading.Lock()
-        self.cma_total = cma_mb
-        self.cma_per = per
-        self.cma_used = 0
-        self.active = None
-        self.open_count = 0
-        self.errors = []
-
-    def try_open(self, job_id):
-        if not self.lock.acquire(blocking=False):
-            return False, "device busy"
-        if self.active is not None:
-            self.lock.release()
-            return False, "session already active"
-        if self.cma_used + self.cma_per > self.cma_total:
-            self.lock.release()
-            return False, "CMA budget exceeded"
-        self.active = job_id
-        self.cma_used += self.cma_per
-        self.open_count += 1
-        return True, "ok"
-
-    def close(self):
-        if self.active is not None:
-            self.cma_used -= self.cma_per
-            self.active = None
-        if self.lock.locked():
-            self.lock.release()
-
-    def encode_frame(self):
-        if self.active is None:
-            self.errors.append("encode without session")
-            return False
-        return True
+HW = {
+    "codecs": 1,                 # Wave420L 单编码核心
+    "cma_pool_mb": 896,          # codec-mm 动态 CMA 池（实测 CmaTotal 1.75G 中视频可用部分）
+    "cma_per_session_mb": 64,    # 单编码会话保守预算
+    "dec_cap_buffers": 8,        # 甜点值，>8 会把 CMA 切碎
+    "cpu_per_stream_pct": 27,    # 实测每路 ffmpeg CPU 占用（20~33% 中值）
+    "concurrent_open_supported": True,   # 实测驱动允许多实例
+}
 
 
-class RoundRobinScheduler:
-    """N 路轮转调度：每路每次拿一个时隙（若干帧），公平释放设备。"""
+def res_label(w, h):
+    """把分辨率归一为实测表里的标签。"""
+    if h <= 720:
+        return "720p"
+    return "1080p"
 
-    def __init__(self, enc, jobs, frames_per_slot=1):
-        self.enc = enc
-        self.jobs = list(jobs)          # [{id,w,h,fps,frames}]
-        self.fps = frames_per_slot
-        self.slots = []                 # (job_id, frames_done)
-        self.rejected = []
-        self.backoffs = 0
 
-    def run(self, max_rounds=1000):
-        remaining = {j["id"]: j["frames"] for j in self.jobs}
-        meta = {j["id"]: j for j in self.jobs}
-        rounds = 0
-        while any(v > 0 for v in remaining.values()) and rounds < max_rounds:
-            rounds += 1
-            for j in self.jobs:
-                jid = j["id"]
-                if remaining[jid] <= 0:
-                    continue
-                ok, why = self.enc.try_open(jid)
-                if not ok:
-                    self.rejected.append((jid, why))
-                    if "CMA" in why:
-                        self.backoffs += 1
-                    continue
-                n = min(self.fps, remaining[jid])
-                for _ in range(n):
-                    if not self.enc.encode_frame():
-                        self.rejected.append((jid, "encode failed"))
-                        break
-                remaining[jid] -= n
-                self.slots.append((jid, n))
-                self.enc.close()
-        return remaining
-
-    def fairness(self):
-        """每路拿到的时隙数最大差（越小越公平）。"""
-        per = {}
-        for jid, n in self.slots:
-            per[jid] = per.get(jid, 0) + 1
-        return (max(per.values()) - min(per.values())) if per else 0
-
-    def summary(self):
-        per = {}
-        for jid, n in self.slots:
-            per[jid] = per.get(jid, 0) + n
-        return {"jobs": len(self.jobs), "slots": len(self.slots),
-                "frames": per, "rejected": len(self.rejected),
-                "backoffs": self.backoffs, "fairness_gap": self.fairness()}
+def per_stream_fps(n, w, h):
+    """N 路并发时每路 fps。查实测表，超出范围按单路/n 线性外推。"""
+    lab = res_label(w, h)
+    table = MEASURED[lab]
+    if n in table:
+        return table[n]
+    base = table[1]
+    # 超出实测档：总吞吐趋近上限（实测 1.3x 单路），每路 = 上限/n
+    ceiling = base * 1.30
+    return max(1.0, ceiling / n)
 
 
 def plan(n, fps=30, width=1920, height=1080):
-    """输出 N 路编码计划：轮转时隙、CMA 预算、单路实际帧率。"""
-    codec_cap = HW["max_fps_1080p"] if height >= 1080 else HW["max_fps_720p"]
-    # 单核心总帧率上限，N 路均分
-    per_fps = codec_cap // n
+    """输出 N 路编码计划。"""
+    lab = res_label(width, height)
+    per = per_stream_fps(n, width, height)
+    total = per * n
+    single = MEASURED[lab][1]
+    scale_eff = (total / single) if single else 1.0
+
     sessions = min(n, HW["cma_pool_mb"] // HW["cma_per_session_mb"])
     cma = sessions * HW["cma_per_session_mb"]
+    cpu = min(100.0, n * HW["cpu_per_stream_pct"])
+
+    # 目标 fps 下的可行性判定
+    feasible = per >= fps
+    # 若不可行，给出保帧率的替代方案
+    alt = None
+    if not feasible:
+        if n > 1:
+            alt = ("降为 %d 路：每路 %.0ffps" %
+                   (n - 1, per_stream_fps(n - 1, width, height)))
+        # 降分辨率
+        if lab == "1080p":
+            alt720 = per_stream_fps(n, 1280, 720)
+            if alt720 >= fps:
+                alt += "；或降到 720p：每路 %.0ffps" % alt720
+
     return {
         "requested_jobs": n,
+        "resolution": "%dx%d (%s)" % (width, height, lab),
         "codec_cores": HW["codecs"],
-        "codec_cap_fps": codec_cap,
-        "per_stream_fps": per_fps,
-        "drop_needed": per_fps < fps,
+        "single_stream_fps": single,
+        "per_stream_fps": round(per, 1),
+        "total_fps": round(total, 1),
+        "scale_efficiency": "%.2fx" % scale_eff,
+        "cpu_estimate_pct": round(cpu, 1),
+        "drop_needed": (not feasible),
+        "target_fps": fps,
+        "feasible": feasible,
+        "alternative": alt,
         "concurrent_sessions": sessions,
         "cma_budget_mb": cma,
         "cma_pool_mb": HW["cma_pool_mb"],
         "dec_cap_buffers": HW["dec_cap_buffers"],
-        "strategy": "round-robin time-slice on single /dev/video0",
-        "note": ("单核心无法真并发；%d 路均分后每路 %.0ffps" % (n, per_fps)) +
-                ("，低于目标 %dfps 需丢帧" % fps if per_fps < fps else "，满足目标帧率"),
+        "strategy": "concurrent multi-instance on /dev/video0 (驱动支持下时分复用)",
+        "note": ("%d 路并发，每路 %.0ffps（总 %.0ffps，扩展效率 %.2fx）" %
+                 (n, per, total, scale_eff)) +
+                ("，满足 %dfps 目标" % fps if feasible else "，低于 %dfps，需降路/降分辨率/丢帧" % fps),
     }
 
 
@@ -166,84 +131,125 @@ def selftest():
         print("  %s %s" % ("OK  " if c else "FAIL", m))
         ok[0] = ok[0] and bool(c)
 
-    print("== 1. 硬件参数合理性 ==")
+    print("== 1. 硬件参数 ==")
     check(HW["codecs"] == 1, "单编码核心")
+    check(HW["concurrent_open_supported"] is True, "驱动支持多实例并发（实测）")
     check(HW["dec_cap_buffers"] == 8, "解码 CAP=8（CMA 甜点）")
-    check(HW["cma_pool_mb"] >= HW["cma_per_session_mb"] * 3, "CMA 支持 ≥3 会话")
 
-    print("== 2. 单设备互斥锁 ==")
-    enc = FakeEncoder()
-    a, wa = enc.try_open("jobA")
-    check(a and enc.active == "jobA", "A 拿到设备")
-    b, wb = enc.try_open("jobB")
-    check((not b) and "busy" in wb, "B 被互斥拒绝: %s" % wb)
-    enc.close()
-    b, wb = enc.try_open("jobB")
-    check(b and enc.active == "jobB", "A 释放后 B 拿到")
-    enc.close()
+    print("== 2. 实测表自洽 ==")
+    # 每路 fps 必须随路数单调下降
+    for lab, t in MEASURED.items():
+        keys = sorted(t)
+        vals = [t[k] for k in keys]
+        check(all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1)),
+              "%s 每路 fps 随路数下降: %s" % (lab, vals))
+        # 总吞吐随路数不下降（并发有正收益）
+        totals = [t[k] * k for k in keys]
+        check(all(totals[i] <= totals[i + 1] * 1.001 for i in range(len(totals) - 1)),
+              "%s 总吞吐不随路数下降: %s" % (lab, [round(x, 1) for x in totals]))
 
-    print("== 3. CMA 预算控制 ==")
-    enc2 = FakeEncoder(cma_mb=100, per=40)
-    r1, _ = enc2.try_open("j1")
-    enc2.close()
-    r2, _ = enc2.try_open("j2")
-    enc2.close()
-    r3, _ = enc2.try_open("j3")
-    check(r1 and r2 and r3, "3×40MB 在 100MB 池内（复用，不累加）")
-    # 占住不放时第二次应被拒
-    enc3 = FakeEncoder(cma_mb=100, per=40)
-    enc3.try_open("x1")   # 故意不 close
-    r, why = enc3.try_open("x2")
-    check((not r) and "busy" in why, "会话占用时拒绝第二路")
+    print("== 3. 查表命中 ==")
+    check(per_stream_fps(1, 1280, 720) == 73.0, "720p 单路 73fps")
+    check(per_stream_fps(2, 1280, 720) == 43.0, "720p 两路 43fps/路")
+    check(per_stream_fps(3, 1280, 720) == 31.0, "720p 三路 31fps/路")
+    check(per_stream_fps(1, 1920, 1080) == 36.0, "1080p 单路 36fps")
+    check(per_stream_fps(2, 1920, 1080) == 20.0, "1080p 两路 20fps/路")
 
-    print("== 4. 三路轮转调度 ==")
-    enc4 = FakeEncoder()
-    jobs = [{"id": "s1", "frames": 10, "w": 1920, "h": 1080, "fps": 30},
-            {"id": "s2", "frames": 10, "w": 1920, "h": 1080, "fps": 30},
-            {"id": "s3", "frames": 10, "w": 1920, "h": 1080, "fps": 30}]
-    sch = RoundRobinScheduler(enc4, jobs, frames_per_slot=1)
-    remaining = sch.run(max_rounds=50)
-    check(all(v == 0 for v in remaining.values()), "三路全部编完: %s" % remaining)
-    s = sch.summary()
-    check(s["frames"] == {"s1": 10, "s2": 10, "s3": 10}, "每路各 10 帧: %s" % s["frames"])
-    check(s["fairness_gap"] <= 1, "公平性差=%d" % s["fairness_gap"])
-    check(s["rejected"] == 0, "零拒绝（正确轮转）")
-    check(not enc4.errors, "无非法编码调用")
+    print("== 4. 外推合理（超出实测档）==")
+    p5 = per_stream_fps(5, 1280, 720)
+    check(0 < p5 <= 73.0 / 3, "720p 五路外推 %.1ffps ≤ 单路/3" % p5)
+    check(p5 * 5 <= 73.0 * 1.31, "五路总吞吐不超上限 1.3x")
 
-    print("== 5. 不等长任务 ==")
-    enc5 = FakeEncoder()
-    jobs5 = [{"id": "a", "frames": 5}, {"id": "b", "frames": 2}, {"id": "c", "frames": 7}]
-    sch5 = RoundRobinScheduler(enc5, jobs5, frames_per_slot=1)
-    rem5 = sch5.run(max_rounds=50)
-    check(all(v == 0 for v in rem5.values()), "不等长任务全部完成: %s" % rem5)
-    check(sch5.summary()["frames"] == {"a": 5, "b": 2, "c": 7}, "各路帧数正确")
-
-    print("== 6. 调度计划 ==")
-    p3 = plan(3, 30, 1920, 1080)
-    check(p3["per_stream_fps"] == 16, "1080p 三路均分 16fps（50//3）")
-    check(p3["drop_needed"] is True, "低于 30fps 目标 → 需丢帧")
-    check(p3["concurrent_sessions"] == 3 and p3["cma_budget_mb"] == 192, "3 会话/CMA 192MB")
+    print("== 5. 计划判定：720p ==")
     p2 = plan(2, 30, 1280, 720)
-    check(p2["per_stream_fps"] == 45, "720p 两路均分 45fps")
-    check(p2["drop_needed"] is False, "720p 两路满足 30fps")
+    check(p2["per_stream_fps"] == 43.0 and p2["feasible"] is True, "720p 两路 43fps 满足 30")
+    check(p2["drop_needed"] is False, "720p 两路无需丢帧")
+    p3 = plan(3, 30, 1280, 720)
+    check(p3["per_stream_fps"] == 31.0 and p3["feasible"] is True, "720p 三路 31fps 满足 30")
+    p4 = plan(4, 30, 1280, 720)
+    check(p4["feasible"] is False, "720p 四路不满足 30fps（外推 <30）")
 
-    print("== 7. JSON 作业解析 ==")
-    sample = [{"id": "x", "frames": 3, "w": 640, "h": 360}]
-    check(json.loads(json.dumps(sample)) == sample, "作业 JSON 往返一致")
+    print("== 6. 计划判定：1080p ==")
+    p1 = plan(1, 30, 1920, 1080)
+    check(p1["per_stream_fps"] == 36.0 and p1["feasible"] is True, "1080p 单路满足 30")
+    p2 = plan(2, 30, 1920, 1080)
+    check(p2["per_stream_fps"] == 20.0 and p2["feasible"] is False, "1080p 两路 20fps 不满足")
+    check(p2["alternative"] is not None, "1080p 两路给出替代方案: %s" % p2["alternative"])
+    check("720p" in (p2["alternative"] or ""), "替代方案包含降分辨率建议")
+
+    print("== 7. CMA 与 CPU 估算 ==")
+    check(p2["cma_budget_mb"] == 2 * HW["cma_per_session_mb"], "两路 CMA 预算")
+    check(p2["cma_budget_mb"] <= HW["cma_pool_mb"], "CMA 预算不超池")
+    check(plan(20, 30, 1920, 1080)["cma_budget_mb"] <= HW["cma_pool_mb"], "路数过多时 CMA 封顶")
+    check(p2["cpu_estimate_pct"] <= 100, "CPU 估算封顶 100%")
+
+    print("== 8. JSON 可序列化 ==")
+    check(json.loads(json.dumps(p2, ensure_ascii=False)) == p2, "计划 JSON 往返一致")
 
     print("\nSELFTEST: %s" % ("PASS" if ok[0] else "FAIL"))
     return 0 if ok[0] else 1
+
+
+# ---------------------------------------------------------------- 设备实测
+def measure():
+    """在真实设备上跑并发测量（需要 /dev/video0 可用）。"""
+    if not os.path.exists("/dev/video0"):
+        print("错误: /dev/video0 不存在，本机不是目标设备或编码栈未启动")
+        return 1
+    tmp = tempfile.mkdtemp(prefix="oesvenc_")
+    print("临时目录:", tmp)
+
+    def enc(tag, size, seconds=3):
+        out = os.path.join(tmp, tag + ".h264")
+        cmd = ["ffmpeg", "-hide_banner", "-y", "-f", "lavfi",
+               "-i", "testsrc2=size=%s:rate=30" % size,
+               "-t", str(seconds), "-pix_fmt", "yuv420p",
+               "-c:v", "h264_v4l2m2m", "-b:v", "4M", "-f", "h264", out]
+        t0 = __import__("time").time()
+        rc = subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dt = __import__("time").time() - t0
+        frames = seconds * 30
+        fps = frames / dt if dt > 0 else 0
+        sz = os.path.getsize(out) if os.path.exists(out) else 0
+        return rc, fps, sz
+
+    print("\n=== 单路 720p ===")
+    rc, fps, sz = enc("s1", "1280x720")
+    print("rc=%d %.1ffps %dB" % (rc, fps, sz))
+
+    print("=== 并发 2 路 720p ===")
+    import threading
+    res = {}
+
+    def w(tag):
+        res[tag] = enc(tag, "1280x720")
+
+    th = [threading.Thread(target=w, args=("p%d" % i,)) for i in range(2)]
+    t0 = __import__("time").time()
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    dt = __import__("time").time() - t0
+    for k in sorted(res):
+        rc, fps, sz = res[k]
+        print("%s rc=%d %.1ffps %dB" % (k, rc, fps, sz))
+    print("两路墙钟 %.2fs ⇒ 总 %.1ffps" % (dt, 60 * 2 / dt))
+
+    print("\n实测结果可直接回填 MEASURED 表。")
+    return 0
 
 
 def main():
     a = sys.argv[1:]
     if "--selftest" in a:
         return selftest()
+    if "--measure" in a:
+        return measure()
     if "--plan" in a:
         i = a.index("--plan")
         n = int(a[i + 1]) if i + 1 < len(a) else 3
-        fps = 30
-        w, h = 1920, 1080
+        fps, w, h = 30, 1920, 1080
         if "--fps" in a:
             fps = int(a[a.index("--fps") + 1])
         if "--width" in a:
