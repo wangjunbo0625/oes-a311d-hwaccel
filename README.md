@@ -366,10 +366,20 @@ oes-vdec-all -D -i dv.h265                              # 等价入口
 **解法：用同芯片的 ARM 原厂 `libMali.so` 作 OpenCL ICD**
 
 关键洞察是 **OpenCL 不需要 EGL、不需要 `/dev/dri`**——ARM 的 OpenCL 实现直接走 kbase。
-只要把它注册成 ICD，就能枚举到设备：
+只要把它注册成 ICD，就能枚举到设备。
+
+> ★ **自 fpk v6.3.1 起这一步是安装期自动完成的**，用户装完包即有 GPU OpenCL，无需任何命令：
+>
+> - `install_callback` 的 4.4b 段把载荷里的 `mali/libMali.so` 部署到 `/usr/local/oes-hwaccel/mali`
+>   （建 5 条软链 + 写 `mali.icd`），并在安装日志打 `[OCL2]` 自检结果；失败只记日志不阻断安装。
+> - `oes-ocl-run` 改为**优先 libMali**（无 libMali 才回落原 rusticl 前缀），
+>   于是 `oes-hdr-ocl-tm` 等所有 OpenCL 调用方自动切换，不必逐个改工具。
+> - 卸载会 `rm -rf $BASE/mali`，不留残留。
+>
+> 下面的手工命令只用于重装 / 体检 / 换 libMali 版本时：
 
 ```bash
-# 1) 安装（libMali.so 需自备，见下）
+# 1) 安装（若已有包内自动部署，可跳过）
 oes-gpu-ocl.sh install /path/to/libMali.so
 
 # 2) 探测

@@ -17,10 +17,14 @@
 #     4K→1080p 点采样   → 3.425 ms/帧 = 292.0 fps
 #     小 kernel 正确性  → PASS
 #
-# ★ libMali.so 是 ARM 专有二进制，**本仓库不随附**。你需要自备：
-#     - 来源 A：同芯片的 OpenWrt/QWRT 固件
-#         usr/lib/mali-vulkan-amlogic-g12b-glibc/lib/libMali.so
-#     - 来源 B：Amlogic 官方 BSP 的 mali 目录
+# ★ 自 fpk v6.3.1 起，安装包已自动完成部署：install_callback 的 4.4b 段会把载荷里的
+#   mali/libMali.so 装到 /usr/local/oes-hwaccel/mali（软链 + mali.icd）并自检，
+#   oes-ocl-run 也已改为优先 libMali ⇒ 用户装完即可用，无需本脚本。
+#   本脚本的手工 install 只用于：重装 / 换 libMali 版本 / 体检（probe、bench）。
+#
+# ★ libMali.so 是 ARM 专有二进制，**本仓库不随附**（fpk 载荷里带）。自备来源：
+#     - 同芯片的 OpenWrt/QWRT 固件：usr/lib/mali-vulkan-amlogic-g12b-glibc/lib/libMali.so
+#     - Amlogic 官方 BSP 的 mali 目录
 #   用法：oes-gpu-ocl.sh install <libMali.so 路径>
 #
 # 用法:
