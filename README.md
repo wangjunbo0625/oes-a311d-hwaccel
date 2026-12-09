@@ -56,7 +56,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 
 | 维度 | QWRT | 我们 | 差距 |
 |---|---|---|---|
-| **解码** | 原厂 `amvdec_*_v4l` 全栈：10bit 高效解、杜比视界双层、HDR10+/CUVA、AV1、H.266、AVS2/3、MVC | 开源 v4l2，8bit 强（HEVC 720p 281fps / 1080p 158fps / 4K 55fps；H.264 720p 约 78fps） | **大**——缺的正是高端格式 |
+| **解码** | 原厂 `amvdec_*_v4l` 全栈：10bit 高效解、AV1、H.266、AVS2/3、MVC；DV/HDR 元数据通路（见 §2.6，双方同源） | 同为原厂 `amvdec_*_v4l`（含全套 DV 代码，见 §2.6）+ 开源 v4l2 入口，8bit 强（HEVC 720p 281fps / 1080p 158fps / 4K 55fps；H.264 720p 约 78fps） | **大**——差在 AV1/H.266/AVS3 微码与 GPU 栈，不在 DV |
 | **编码 H.264** | `amvenc_multi` 多路并发，三路时钟 | 自研 `oes_venc_m2m` 单路，2.57× 实时 | 中——差在并发数 |
 | **编码 HEVC** | `vpu.ko` 有 `Chip efuse disabled H265` 检查，同样判死 | 早期也 `-EINVAL`；现已突破（Wave420L 1080p 48.9fps、零错误） | 从"平"变**我们领先** |
 | **GPU / OpenCL** | 原厂 `libMali.so` 48.9MB（实测），OpenCL 411 处符号 + Vulkan 17 处 + EGL/GLES 完整 | panfrost + rusticl，img2vec 上纯 GPU 比纯 CPU 还慢 3× | **大** |
@@ -82,7 +82,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **AV1 解码** | ❌ 芯片硬限制 | 微码只有 sc2/t3/t5d/t7/tm2 版本，A311D 无 AV1 解码器（A311D2 才有） |
 | **H.266 / VVC 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **AVS3 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
-| **杜比视界双层 / HDR10+ / CUVA** | ⚠️ 真 DV 输出做不到；**基础层降级已实现** | QWRT 也仅有 `parser_dolby_vision_enable` / `dv_duallayer` 解析钩子、**没有 dovi.ko**；设备缺 DV 授权 + P010 出口 + headless。已实现 `--dovi-bl` 剥 RPU/EL 按 HEVC Main10 解（HDR10 8bit 出口，非真 DV），详见 §2.3 |
+| **杜比视界 / HDR10+ / CUVA** | ⚠️ **DV 解码+RPU 元数据透传：双方模块同源、能力相同**（反编译证实，见 §2.6）；本机合成/显示两端都做不了 | 已具备与 QWRT 相同的内核 DV 通路（`vdec_set_dv_metawithel` / `aml_bind_dv_buffer` / `"DolbyVision":true`）；真 DV 输出受 eFuse+P010+headless 限制，另提供 `--dovi-bl` 基础层降级 |
 | **HEVC 10bit 编码** | ❌ 驱动输出格式限制 | 驱动 OUTPUT 格式只到 8bit |
 | **H.264 多路编码** | ⚠️ 工程缺口 | QWRT 三路并发，我们单路 |
 | **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍 |
@@ -258,45 +258,61 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 最小可行路径：先只移植解码器（`amvdec_h265_v4l` 等 + 微码），让影视能高效解 10bit/DV，编码沿用现有方案。
 
-### 2.6 杜比视界：QWRT 取证与设备上的实现办法
+### 2.6 杜比视界：完整解包 + 反编译取证（2026-12-09 重做）
 
-**结论先行**：真杜比视界输出（DV 信号 + 双层合成）在咱们设备上做不到；但 **DV 片源能播**，办法是剥掉元数据只解基础层，已实现为 `--dovi-bl`。
+> 本节推翻本仓库早前"QWRT 杜比只是未启用钩子"的结论。那次判断错在两点：
+> ① 只解了 rootfs、**没解 64MB 的 boot/内核分区**；
+> ② 只扫模块 `.text` 里的直接 `bl`，漏掉了**跨模块的 undefined 符号调用**（Amlogic 框架的真实调用方式）。
 
-**QWRT 里到底有什么**（离线全 rootfs 字符串取证，2026-12-09）：
+**一、大雕说的"支持杜比"是什么 —— 是真的，但要看清层次**
 
-| 模块 | 命中的杜比痕迹 | 性质 |
+把 QWRT 镜像（341MB，MBR 三分区：64MB FAT32 boot / 256MB SquashFS rootfs / 2GB 数据）完整重解，
+并从 boot 分区按 `ARMd` magic 提取出 25.5MB 内核镜像后，用 `pyelftools` + `capstone` 离线反汇编 ARM64 模块：
+
+| 层次 | 证据（反编译，不是字符串猜测） | 判定 |
 |---|---|---|
-| `amvdec_h265.ko` / `amvdec_h265_v4l.ko` | `parser_dolby_vision_enable`、`dv_duallayer`、`dv_profile` | 解码器**内部解析参数** |
-| `amvdec_ports.ko` | `dolbyvision_std rpu`、`aml_bind_dv_buffer` | RPU 缓冲绑定 |
-| `stream_input.ko` | `force_dv_mode`、`vdec_set_dv_metawithel` | 输入流元数据开关 |
-| `decoder_common.ko` | `"DolbyVision": true` | 能力上报标记 |
-| **全镜像** | **没有 `dovi.ko`** | QWRT 也没有 DV 合成驱动 |
+| 解码器解析 | `amvdec_h265_v4l.ko` 的 `__param` 段有 `parser_dolby_vision_enable`（uint）、`dv_duallayer`、`dv_profile` | ✅ 有 |
+| 输入流开关 | `stream_input.ko` **undefined 引用 `vdec_set_dv_metawithel`** —— parser 真的调用它 | ✅ 真调用链 |
+| 元数据开关实现 | `decoder_common.ko` 的 `vdec_set_dv_metawithel`（`.text.unlikely` 0x0）反汇编：写 `isdvmetawithel` 标志 + `_printk("[amlcom]:isdvmetawithel=%d")` | ✅ 有实现，非 stub |
+| RPU 缓冲 | `aml_bind_dv_buffer`（`0xcac0`,80B）/ `aml_bind_hdr10p_buffer`（`0xcb10`,64B）：32 项环形缓冲绑定，索引 `& 0x1f` | ✅ 有实现 |
+| 元数据挂帧 | `set_meta_data_to_vf`（`0x2948`,476B）：magIC `0x4d455441`（"ATEM"）写进输出帧元数据区，所有 `amvdec_*_v4l` 都 undefined 引用它 | ✅ 真链路 |
+| 能力上报 | `decoder_common.ko` rodata 有 `"DolbyVision": true`、`"multi_frame_dv": true`、`"HDR": true`，以及 `frame_dv` / `multi_frame_dv` profile 表 | ✅ 上报 DV |
+| 音频杜比 | 内核与模块有 `Dolby Digital +`、`DTS-HD`、`amadec_truehd`、完整 SPDIF/HDMI 音频时钟 | ✅ 音频透传 |
 
-所以"QWRT 有杜比"是误解：它只有**解析钩子**，没有完整的 DV 播放栈。
+**所以"QWRT 支持杜比"成立**，指的就是：**HEVC 解码层完整解析 DV RPU、把 DV 元数据透传到输出帧**，
+加上音频层 Dolby Digital+/DTS-HD 透传。之前说的"零调用者/未启用接口"是错的——
+正确调用方式是跨模块 undefined 符号（`stream_input.ko → vdec_set_dv_metawithel`，
+`amvdec_*_v4l → set_meta_data_to_vf`），而不是模块内直接 `bl`。
 
-**反编译复核（不是只看字符串）**：用 `pyelftools` + `capstone` 离线反汇编 QWRT 的 ARM64 模块——
+**二、关键结论：这套 DV 代码我们设备上本来就有，和 QWRT 同源**
 
-- `amvdec_h265.ko` 的 `__param` 段里定位到 `parser_dolby_vision_enable`（偏移 `0xa80`），
-  `kernel_param.ops = param_ops_uint`，是个**默认关闭的 uint 开关**；模块符号表被 strip，
-  没有任何带 `dv`/`dolby` 的函数符号。
-- `amvdec_ports.ko` 反汇编出 `aml_bind_dv_buffer`（`0xcac0`，80 字节）：从环形数组取一对 DV 缓冲
-  绑定到两个输出指针，索引对 32 取模。**这是元数据缓冲绑定，不是 BL/EL 图像合成**。
-- 全 `.text` 扫 `bl` 调用点：`aml_bind_dv_buffer` / `vdec_set_dv_metawithel` **零调用者**；
-  QWRT 的 `/etc`、`/www` 配置里 `parser_dolby_vision_enable` / `force_dv_mode` / `dv_duallayer`
-  **零命中**，没有任何脚本把它们打开。
-- 结论：QWRT 的 DV 代码是 Amlogic BSP 预留的**未启用接口**。它既没有合成驱动，也没有启用，
-      更没有用户态播放器（QWRT 无 ffmpeg / gst-launch / kodi / mpv）。
+逐字节对比 QWRT 6.18.51 与我们 c1278 包里的模块（vermagic `6.18.18.c1151-trim`）：
 
-**真 DV 为什么做不到**（四个必要条件，本设备全缺）：
+| 函数/字符串 | QWRT | 我们设备（re2 / fpk target） |
+|---|---|---|
+| `vdec_set_dv_metawithel` / `isdvmetawithel` | ✅ | ✅ |
+| `set_meta_data_to_vf` / `frame_dv` / `multi_frame_dv` | ✅ | ✅ |
+| `aml_bind_dv_buffer` / `aml_bind_hdr10p_buffer` | ✅ | ✅ |
+| `dolbyvision_std rpu` / `dv_profile` | ✅ | ✅ |
+| `"DolbyVision": true` 能力上报 | ✅ | ✅ |
+| `parser_dolby_vision_enable` / `dv_duallayer` / `dv_profile` 模块参数 | ✅ | ✅（h265_v4l） |
 
-| 必要条件 | 本设备现状 |
-|---|---|
-| SoC eFuse DV 授权 | A311D/G12B 无（仅 S922X-J 带） |
-| `dovi.ko` 做 BL+EL 合成 | 无，QWRT 也无 |
-| P010 10bit CAP 出口 | G12B v4l ucode 只出 8bit，P010 被静默改写成 NM21 |
-| HDMI TX + HDCP | 设备 headless，DT 无 display / vpp / hdmitx / dovi 节点 |
+两者都是 Amlogic G12B BSP 同源产物 —— **DV 解码与元数据透传能力，QWRT 有，我们也有，不存在差距**。
+差距只在于**用户态播放器**：QWRT 无 ffmpeg/kodi/mpv，飞牛有完整影视，但飞牛影视没有消费这层 DV 元数据。
 
-**能落地的办法 —— 基础层降级**（本轮已实现）：
+**三、真 DV 显示为什么两端都做不到**（不是我们独有缺陷）
+
+| 必要条件 | QWRT | 我们设备 |
+|---|---|---|
+| SoC eFuse DV 授权 | A311D/G12B 无（仅 S922X-J 带） | 同 |
+| `dovi.ko` 做 BL+EL 合成 | 无 | 无（同） |
+| P010 10bit CAP 出口 | G12B v4l ucode 只出 8bit | 同 |
+| HDMI TX + HDCP / DV 显示 | DTB 有 `hdmitx`，但无 dovi/vpp/display 节点 | headless，DT 无 hdmitx/dovi 节点 |
+
+**真正的实现办法**：内核解出 DV 基础层 + RPU 元数据后，经 HDMI **透传给支持 DV 的外接电视**由电视合成
+——这是 QWRT 的实际玩法；飞牛设备 headless 连 hdmitx 都没有，此路不通。所以在飞牛上落地的办法是：
+
+**四、能落地的办法 —— 基础层降级**（已实现）
 
 ```bash
 oes-vdec.py --dovi-bl -f hevc -i dv.h265 -o out.yuv     # 剥 RPU/EL 只解基础层
@@ -306,8 +322,8 @@ oes-vdec-all -D -i dv.h265                              # 等价入口
 - HEVC NAL type **62** = DV RPU，type **63** = 增强层 EL；两者剥掉后就是普通 HEVC Main10 基础层。
 - 复用已打通的 10bit 硬解（8bit 出口，4K10 57fps），输出 HDR10 静态元数据 + NV12。
 - 自测用构造 NAL 验证：4 基础层 + 1 RPU + 1 EL → 剥离后剩 4 个，无 RPU/EL 残留。
-- **边界**：单层 DV（Profile 8.x）的 RPU 本就是兼容元数据，忽略后按 HDR10 播是标准降级；
-  双层 DV（Profile 7）的 EL 被丢弃，逐帧动态 tonemap 全部丢失。这是"能播"，不是"完整还原"。
+- **边界**：单层 DV（Profile 8.x）忽略 RPU 按 HDR10 播是标准降级；双层 DV（Profile 7）EL 被丢弃、
+  逐帧动态 tonemap 丢失。这是"能播"，不是"完整还原"；但内核 DV 元数据通路本身双方完全对等。
 
 ---
 
