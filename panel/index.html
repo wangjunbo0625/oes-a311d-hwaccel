@@ -3,80 +3,90 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OES 运行状态</title>
-<link rel="stylesheet" href="/style.css">
+<title>OES/P 全硬件加速</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.hwchk{margin:14px 0;padding:14px;border:1px solid #e3e6ec;border-radius:10px;background:#fff}
+.hwchk h3{margin:0 0 8px;font-size:15px}
+.btn{display:inline-block;padding:8px 16px;border:0;border-radius:6px;background:#2f7de1;color:#fff;font-size:14px;cursor:pointer}
+.btn:disabled{background:#9bb4d4;cursor:default}
+.btn.dl{background:#22a06b;text-decoration:none;margin-left:8px}
+.hint{color:#666;font-size:12px;margin-top:6px;line-height:1.6}
+.verdict{margin-top:10px;padding:8px 12px;border-radius:6px;font-size:14px;font-weight:600;display:none}
+.verdict.ok{background:#e6f7ee;color:#18794e}
+.verdict.warn{background:#fff4e0;color:#a15c00}
+.verdict.bad{background:#fdeaea;color:#b3261e}
+.cnt{font-size:13px;color:#444;margin-top:6px;display:none}
+.grp{margin-top:10px;display:none}
+.grp h4{margin:8px 0 4px;font-size:13px;color:#333}
+.row{font-size:12px;line-height:1.7;border-bottom:1px dashed #eee;padding:2px 0}
+.st{display:inline-block;width:44px;font-weight:700}
+.st.PASS{color:#18794e}.st.WARN{color:#a15c00}.st.FAIL{color:#b3261e}.st.INFO{color:#666}
+.det{color:#777}
+
+.verbar{margin:8px 0;padding:8px 12px;background:#f5f7fa;border:1px solid #e3e6ec;border-radius:8px;font-size:13px;color:#555}
+.verbar b{color:#26303a}
+.vbtn{margin-left:12px;padding:5px 12px;border:1px solid #2f7de1;background:#fff;color:#2f7de1;border-radius:6px;cursor:pointer;font-size:12px}
+.vbtn:hover{background:#eaf2fd}
+.updbox{margin:8px 0;padding:12px 14px;border:1px solid #f0c36d;background:#fffaf0;border-radius:8px}
+.updtitle{font-size:14px;font-weight:700;color:#a15c00;margin-bottom:6px}
+.updnotes{font-size:12px;color:#555;line-height:1.6;white-space:pre-wrap;max-height:150px;overflow:auto;margin-bottom:8px}
+</style>
 </head>
 <body>
 <div class="page">
+
+  <div class="verbar" id="verbar">
+    <span>版本 <b id="cur-ver">--</b></span>
+    <button class="vbtn" id="btn-update" title="检查 GitHub 上的新版本">⟳ 检查更新</button>
+    <span id="upd-msg"></span>
+  </div>
+  <div class="updbox" id="updbox" style="display:none">
+    <div class="updtitle" id="updtitle"></div>
+    <div class="updnotes" id="updnotes"></div>
+    <a class="btn dl" id="updlink" href="#" target="_blank" rel="noopener">查看 Release / 下载</a>
+  </div>
   <div class="head">
     <div class="h1">运行状态</div>
     <div class="h2" id="uptime">OES</div>
   </div>
 
   <div class="grid">
-    <!-- CPU -->
     <div class="card">
-      <div class="card-head">
-        <span class="ico">CPU</span>
-        <span class="name">CPU</span>
-      </div>
+      <div class="card-head"><span class="ico">CPU</span><span class="name">CPU</span></div>
       <div class="card-body">
-        <div class="metrics">
-          <div class="m"><span class="k">温度</span><span class="v" id="cpu-temp">--</span></div>
-        </div>
+        <div class="metrics"><div class="m"><span class="k">温度</span><span class="v" id="cpu-temp">--</span></div></div>
         <svg class="ring" viewBox="0 0 100 100">
           <circle class="tr" cx="50" cy="50" r="42"/>
-          <circle class="br blue" id="cpu-bar" cx="50" cy="50" r="42"
-                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <circle class="br blue" id="cpu-bar" cx="50" cy="50" r="42" transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
           <text class="ptxt" id="cpu-val" x="50" y="56">--</text>
         </svg>
       </div>
     </div>
-
-    <!-- 内存 -->
     <div class="card">
-      <div class="card-head">
-        <span class="ico">RAM</span>
-        <span class="name">内存</span>
-      </div>
+      <div class="card-head"><span class="ico">RAM</span><span class="name">内存</span></div>
       <div class="card-body">
-        <div class="metrics">
-          <div class="m"><span class="k">已使用</span><span class="v" id="mem-used">-- GB</span></div>
-        </div>
+        <div class="metrics"><div class="m"><span class="k">已使用</span><span class="v" id="mem-used">-- GB</span></div></div>
         <svg class="ring" viewBox="0 0 100 100">
           <circle class="tr" cx="50" cy="50" r="42"/>
-          <circle class="br blue" id="mem-bar" cx="50" cy="50" r="42"
-                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <circle class="br blue" id="mem-bar" cx="50" cy="50" r="42" transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
           <text class="ptxt" id="mem-val" x="50" y="56">--</text>
         </svg>
       </div>
     </div>
-
-    <!-- GPU -->
     <div class="card">
-      <div class="card-head">
-        <span class="ico">GPU</span>
-        <span class="name">GPU</span>
-      </div>
+      <div class="card-head"><span class="ico">GPU</span><span class="name">GPU</span></div>
       <div class="card-body">
-        <div class="metrics">
-          <div class="m"><span class="k">频率</span><span class="v sm" id="gpu-mhz">-- MHz</span></div>
-        </div>
+        <div class="metrics"><div class="m"><span class="k">频率</span><span class="v sm" id="gpu-mhz">-- MHz</span></div></div>
         <svg class="ring" viewBox="0 0 100 100">
           <circle class="tr" cx="50" cy="50" r="42"/>
-          <circle class="br blue" id="gpu-bar" cx="50" cy="50" r="42"
-                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <circle class="br blue" id="gpu-bar" cx="50" cy="50" r="42" transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
           <text class="ptxt" id="gpu-val" x="50" y="56">0%</text>
         </svg>
       </div>
     </div>
-
-    <!-- VPU -->
     <div class="card">
-      <div class="card-head">
-        <span class="ico">VPU</span>
-        <span class="name">VPU 硬解</span>
-      </div>
+      <div class="card-head"><span class="ico">VPU</span><span class="name">VPU 硬解</span></div>
       <div class="card-body">
         <div class="metrics">
           <div class="m"><span class="k">解码</span><span class="v sm" id="vpu-codec">空闲</span></div>
@@ -84,16 +94,28 @@
         </div>
         <svg class="ring" viewBox="0 0 100 100">
           <circle class="tr" cx="50" cy="50" r="42"/>
-          <circle class="br green" id="vpu-bar" cx="50" cy="50" r="42"
-                  transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <circle class="br green" id="vpu-bar" cx="50" cy="50" r="42" transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
           <text class="ptxt" id="vpu-val" x="50" y="56">0%</text>
         </svg>
       </div>
     </div>
   </div>
 
+  <div class="hwchk">
+    <h3>硬件全通检测</h3>
+    <div class="hint">检测 VPU / NPU / GPU 是否全通，并对照安装包的能力声明逐项判定。会实际运行官方探针（约 1 分钟），报告自动保存到 NAS 下载目录：<b>/vol1/1000/Download/OES硬件全通检测报告.txt</b>（飞牛「文件管理」→ Download）。</div>
+    <div style="margin-top:10px">
+      <button class="btn" id="btn-check">开始检测</button>
+      <a class="btn dl" id="btn-dl" href="api/hwcheck/report" style="display:none">下载报告 txt</a>
+    </div>
+    <div class="verdict" id="verdict"></div>
+    <div class="cnt" id="cnt"></div>
+    <div class="grp" id="grp"></div>
+    <div class="hint" id="chk-hint" style="display:none"></div>
+  </div>
+
   <div class="foot" id="foot">GPU 频率档位 · VPU 取 /sys/class/vdec 实时帧计数 · 每 2 秒刷新</div>
 </div>
-<script src="/app.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

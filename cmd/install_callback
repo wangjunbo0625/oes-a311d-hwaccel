@@ -172,7 +172,7 @@ BIN="$BASE/bin"
 STATE=/var/lib/oes-hwaccel
 SYSBIN=/usr/local/bin
 
-# ===== v5.9.39 新增：解包目录整体迁到数据盘（其他用户机器自动腾空间）=====
+# ===== v5.9.39 新增：解包目录整体迁到数据盘（朋友机器自动腾空间）=====
 # 【为什么必须在这里】appcenter 把 app.tgz 解到 $T（根分区）要占约 1.3G；安装
 #   过程中又会把 ocl/npu/kos 再复制一份到 $BASE（约 979M）。旧版等到流程末尾
 #   §5.7 才搬迁，峰值 2.3G —— 根分区稍紧就会把微码/单元写成 0 字节。
@@ -463,7 +463,7 @@ _stop_users() {
 #   onethingcloud,oes / onethingcloud,oes-plus）。这种做法每遇到一款新外壳就要加一条
 #   分支，而网心云壳子远不止这几款：OES / OES Plus / OESP / 各批次 -00050000 变体、
 #   以及第三方刷了 fnOS 的同 SoC 盒子。名单法的必然结果就是「一出新型号就装不上、
-#   得等作者改包」，这与「让更多人用得上」是矛盾的。
+#   得等作者改包」，这与「让更多朋友用得上」是矛盾的。
 #
 #   v6.1.0 改为认**硬件能力**：只要 aarch64 + Amlogic g12 家族 + 有设备树就放行，
 #   装什么、不装什么由下面探测出的能力矩阵决定。新型号不需要改包 ——
@@ -651,7 +651,7 @@ if [ "$NPU_CAP" = "1" ]; then _p_npu="启用（含相册 AI）"; else _p_npu="�
 if [ "$_VPU_GO" = "1" ]; then _p_vpu="启用"; elif [ "$CAP_VPU" = "1" ]; then _p_vpu="暂停（SoC 未验证，OES_VPU_FORCE=1 可强试）"; else _p_vpu="跳过（无 VPU 硬件）"; fi
 log "[CAP] 部署策略     : NPU=$_p_npu  VPU 硬解/硬编=$_p_vpu  GPU=$CAP_GPU"
 log "[CAP] ========================================================"
-# 能力矩阵落盘：用户回传这一个文件，就等于回传了「机型指纹」
+# 能力矩阵落盘：朋友回传这一个文件，就等于回传了「机型指纹」
 if mkdir -p "$BASE/etc" 2>/dev/null; then
     {
         printf 'generated_at=%s\n' "$(date -Is 2>/dev/null || date)"
@@ -774,7 +774,7 @@ else
                 }
                 _dtb_norm "$_W/live.dts" > "$_W/a.n"
                 _dtb_norm "$_W/ref.dts"  > "$_W/b.n"
-                # 热控/风扇差异单独容忍：本包 oes-fan 会接管热控，这类差异不影响注入
+                # 热控/风扇差异单独容忍：v6.3.0 起本包不再接管热控，此类差异一律放行
                 _dtb_thermal_free() {
                     grep -vE '((trip_point|polling-delay|hysteresis|cooling-|thermal-zones|pwm-fan|fan-supply|gpio-fan|critical|_temp)[^ ]* =|thermal-zones|fan[^ ]* =)' "$1"
                 }
@@ -785,7 +785,7 @@ else
                     _dtb_why="结构一致（唯一差异是本包注入的 amvenc_avc / hevc_enc 节点）"
                 elif cmp -s "$_W/a.t" "$_W/b.t"; then
                     _dtb_ok=1
-                    _dtb_why="结构一致（差异仅限风扇/温控参数，本包 oes-fan 会接管热控，放行）"
+                    _dtb_why="结构一致（差异仅限风扇/温控参数，v6.3.0 起本包不再接管热控，放行）"
                 else
                     _dtb_why="结构不一致 → [$(comm -3 "$_W/a.n" "$_W/b.n" | grep -vE '^[[:space:];{}]*$' | head -12 | tr '\n' '|' | tr -d '\r')]"
                 fi
@@ -819,7 +819,7 @@ fi
 # 【为什么需要这一段】
 #   v5.9.21 只携带按 c1191 编译的一套模块，在 fnOS 1.2.0701（内核 6.18.18.c1151-trim）
 #   上会被 0.3 直接硬拦截——包是好包，只是对老系统"装不上"。
-#   为了同一份 fpk 既能装最新系统、也能装还在 0701 的其他用户机器，包内 app/kos/ 下
+#   为了同一份 fpk 既能装最新系统、也能装还在 0701 的朋友机器，包内 app/kos/ 下
 #   同时携带两套**按各自内核编译并实测通过**的模块集：
 #     kos/c1191/  ← fnOS 1.2.1010+（内核 6.18.18.c1191-trim）★ NPU 走 genpd 修复版 galcore
 #     kos/c1151/  ← fnOS 1.2.0701 （内核 6.18.18.c1151-trim）★ NPU 走原厂 Getpower_99 路径
@@ -1349,7 +1349,17 @@ if [ "$_OES_NPU_OVERLAY" = "1" ]; then
             log "[NPU][警告] 覆盖 vendor galcore 失败，NPU 将退回厂商驱动（卡片可显示、推理不可用）"
         fi
     else
-        log "[NPU][警告] 覆盖 vendor galcore 跳过（包内缺 galcore.ko 或 vendor 路径不存在）"
+        # 6.3.1 修复：c1278 的 vendor 路径没有 galcore.ko（原厂不带该文件），
+        #   原逻辑 [ -f "$GAL" ] 直接跳过 ⇒ 没有任何模块可被 modprobe。
+        #   改为装到 /lib/modules/$KVER/extra/ 并 depmod，modules-load.d 即可加载。
+        _extra="/lib/modules/$KVER/extra"
+        if [ -f "$T/npu/kernel/galcore.ko" ] && mkdir -p "$_extra" 2>/dev/null \
+           && install -m 0644 "$T/npu/kernel/galcore.ko" "$_extra/galcore.ko" 2>/dev/null; then
+            depmod -a "$KVER" 2>/dev/null || true
+            log "[NPU] vendor 无 galcore，已装 $_extra/galcore.ko（$(stat -c%s "$_extra/galcore.ko" 2>/dev/null) B）并 depmod"
+        else
+            log "[NPU][警告] 覆盖 vendor galcore 跳过（包内缺 galcore.ko 或 vendor 路径不存在）"
+        fi
     fi
 
     # 确保 modules-load.d 存在未注释的 galcore 行（被注释过就恢复，没有就补）
@@ -1660,6 +1670,36 @@ else
     log "[OCL] 包内无 ocl/ 载荷，跳过"
 fi
 
+# =============================================================== 4.4b GPU OpenCL 原生路径（libMali / kbase）
+# 为什么加这段：4.4 的 rusticl 前缀依赖 panfrost + /dev/dri/renderD*，而本机是 headless
+#   —— /dev/dri 整个目录不存在，只有 /dev/mali0（kbase）⇒ rusticl 永远枚举不到设备
+#   （实测 devices rc=-1 n=0，用户拿不到 GPU 计算）。
+#   改用同芯片 ARM 原厂 libMali.so 作 OpenCL ICD：走 kbase，不需要 DRM。
+#   实测 Mali-G52 r0p0 / OpenCL 3.0：1080p tonemap 4.9ms（204fps）、4K→1080p 缩放 3.3ms（300fps）。
+#   部署到 $BASE/mali，oes-ocl-run 会优先使用；失败只记日志，不影响其余功能。
+if [ -f "$T/mali/libMali.so" ]; then
+    log "[OCL2] ---- Mali-G52 原生 OpenCL（libMali / kbase，无需 /dev/dri）----"
+    _md="$BASE/mali"
+    if mkdir -p "$_md" 2>/dev/null && install -m 0755 "$T/mali/libMali.so" "$_md/libMali.so" 2>/dev/null; then
+        for _n in libEGL.so.1 libGLESv2.so.2 libOpenCL.so.1 libvulkan.so.1 libgbm.so.1; do
+            ln -sf libMali.so "$_md/$_n" 2>/dev/null
+        done
+        printf '%s\n' "$_md/libMali.so" > "$_md/mali.icd" 2>/dev/null
+        chmod 0644 "$_md/mali.icd" 2>/dev/null
+        log "[OCL2] 已部署 $_md/libMali.so（$(stat -c%s "$_md/libMali.so" 2>/dev/null) 字节, md5=$(md5sum "$_md/libMali.so" 2>/dev/null | cut -d' ' -f1)）"
+        _mdv=$(OCL_ICD_VENDORS="$_md" LD_LIBRARY_PATH="$_md" clinfo -l 2>/dev/null | grep -m1 -i 'Mali-G')
+        if [ -n "$_mdv" ]; then
+            log "[OCL2] 自检通过：$_mdv  （所有 oes-ocl-run / oes-hdr-ocl-tm 自动走这条）"
+        else
+            log "[OCL2][注意] 未枚举到 Mali 设备；oes-ocl-run 会回落到 rusticl（不影响其余功能）"
+        fi
+    else
+        log "[OCL2][注意] libMali 部署失败（不影响 GPU/NPU/VPU 其余功能）"
+    fi
+else
+    log "[OCL2] 包内无 mali/libMali.so，跳过"
+fi
+
 # =============================================================== 4.5 VPU（厂商栈全格式硬解）
 log "[VPU] ---- 厂商 V4L2 解码栈（oes_codec_io + vpu + 全格式 amvdec）----"
 #
@@ -1884,6 +1924,17 @@ if [ -d "$T/panel" ]; then
     done
     install -m 0644 "$T/panel/oes-panel.service" /etc/systemd/system/oes-panel.service 2>/dev/null
     systemctl daemon-reload 2>/dev/null
+    # v6.3.1：VERSION 文件（本地版本判定的权威来源）。
+    # 此前从不安装它 ⇒ oes-panel 只能读 /var/apps/<app>/manifest（可能是历史遗留的陈旧副本）。
+    if [ -f "$T/VERSION" ]; then
+        install -m 0644 "$T/VERSION" "$BASE/VERSION" 2>/dev/null
+    fi
+    # v6.3.1：bin 全量覆盖——逐项 install 会漏掉新增脚本（如 oes-hwcheck.py / oes-gpu-ocl.sh）。
+    if [ -d "$T/bin" ]; then
+        mkdir -p "$BASE/bin"
+        cp -a "$T/bin/." "$BASE/bin/" 2>/dev/null
+        chmod 0755 "$BASE/bin"/* 2>/dev/null
+    fi
     systemctl enable oes-panel.service 2>/dev/null
     # 立即启动；失败不阻断安装（自检会反映）
     if systemctl restart oes-panel.service 2>/dev/null; then
@@ -2301,7 +2352,7 @@ if [ -f "$T/vpu/oes-hevc-load.sh" ]; then
         && log "[HEVC] 已安装 oes-hevc-load.sh"
 fi
 
-# ★ v6.2.19：安装期直接建 wave/monet.bin 软链（实测反馈的真 bug）
+# ★ v6.2.19：安装期直接建 wave/monet.bin 软链（朋友实测反馈的真 bug）
 #   包只投放 $BASE/hevc/monet.bin，而 oes_w4enc 读的是 $BASE/wave/monet.bin。
 #   v6.2.17 只在 oes-hevc-load.sh 里加了运行时自愈，但：
 #     · 安装完不重启时，vencd 可能先于脚本跑起来 ⇒ [w4enc] 固件打开失败 ⇒ -2；
@@ -2970,94 +3021,7 @@ else
     log "[MEDIAFIX][注意] 缺 lib/ 或 drop-in 模板，跳过 mediasrv 修复层"
 fi
 
-# =============================================================== 4.98 风扇策略（v4.8.1）
-# 目标：**65℃ 启动 / 60℃ 停止**。
-# 【为什么要接管】fnOS 自带 /usr/trim/bin/pwm-fancontrol.sh（由 pwm-fancontrol.service
-#   拉起）读 /boot/board.json 运行 /usr/sbin/fancontrol，其**默认起转温度是 45℃**，
-#   且每秒向 pwm1 写值 ⇒ 持续覆盖内核 thermal 策略（现场：46~47℃ 风扇就转）。
-# 【做法】oes-fan.sh：停用并硬屏蔽厂商守护 → 热控策略锁 step_wise → 把内核 cpu-thermal
-#   的 active 触发点写成 65℃（回差 5℃ ⇒ 60℃ 停转）→ 装开机守卫 oes-fan.service
-#  （每次开机重写，防 fnOS 升级后厂商守护复活）。零轮询、零常驻进程，逻辑由内核保证。
-# 【★ 关键：不能假定 DTB 已是 65】本机实测 DTB 的 cpu-active **出厂原值是 60000/5000**
-#   （60℃ 起 / 55℃ 停），旧脚本把它当"65/60 的另一种写法"接受 ⇒ 误判就绪。
-#   现在由 ensure_trip() 在运行时改写为 65000，开机守卫每次重写。
-#   trip_point_*_hyst 在内核里**只读**，故"停转温度"沿用本机 DTB 回差（本机 5000 ⇒ 60℃）。
-# 【实测】--selftest（内核 emul_temp 模拟）：62℃ 停 / 66℃ 转 / 63℃ 保持转 / 59℃ 停 ⇒ PASS。
-# 【还原】oes-fan --uninstall（交回厂商接管并写回 trip 原值）；或卸载本包。
-# 【可关】OES_FAN_POLICY=0 安装时跳过；OES_FAN_SKIP_SELFTEST=1 应用时跳过快验。
-# ★★ v4.9.0（2026-10-14）变更：**默认不再自动接管** ★★
-#   第三方 4.8.2 实测反馈：oes-fan 默认把 65/60 写进内核 trip，会**覆盖用户
-#   自己设的风扇策略**（用户已在 DTB/board.json 里调过）。故改为 **opt-in**。
-#   启用方式三选一（任选其一即可）：
-#     ① 安装前 export OES_FAN_POLICY=1
-#     ② 先 touch /etc/oes-hwaccel/fan.enable（持久化选择，升级时也生效）
-#     ③ 安装后手动执行： /usr/local/oes-hwaccel/bin/oes-fan --apply && oes-fan --boot
-log "[FAN] ---- 风扇策略（65℃ 启动 / 60℃ 停止；★v5.9.5 起默认接管）----"
-_FAN_WANT="${OES_FAN_POLICY:-}"
-# =============================== v5.9.5：★ 默认接管 65℃ 启 / 60℃ 停 ★
-# 【为什么改回默认开】v4.9.0 出于"怕覆盖用户自设策略"改成了 opt-in，结果 v5.9.3/v5.9.4
-#   装完仍是厂商 pwm-fancontrol 的 45℃ 起转（实测 47℃ 就 PWM=255 满速），
-#   用户明确要求：**65℃ 启 / 60℃ 停要每版都在**。
-# 【关闭方式】OES_FAN_POLICY=0 或 touch /etc/oes-hwaccel/fan.disable（持久）。
-if [ -z "$_FAN_WANT" ]; then
-    if [ -e /etc/oes-hwaccel/fan.disable ]; then
-        _FAN_WANT=0
-    else
-        _FAN_WANT=1
-    fi
-fi
-# v6.0.1：无 NPU 机型（OESP / OES Plus）原厂用的是 gpio-fan，且用户普遍已装
-#   oesp-fanctl 这类风扇 App，自己设过策略。本包默认**不接管**热控 trip，
-#   免得一装就把人家的 65/60 写进内核、覆盖掉用户策略。
-# v6.1.0 通用化：不再只看「有没有 NPU」，而是先探测**本机是否已有风扇管控在跑**
-#   （oesp-fanctl / fanctl / fancontrol / trim-fan 等）。有人在管就不抢，
-#   这比按机型猜更准 —— 换任何外壳都成立。
-#   确需接管：OES_FAN_POLICY=1 安装，或装完 sh $BASE/oes-fan.sh --apply
-_FAN_USER_APP=""
-for _fa in oesp-fanctl fanctl fancontrol trim-fan fan-daemon; do
-    pgrep -f "$_fa" >/dev/null 2>&1 && { _FAN_USER_APP="$_fa"; break; }
-done
-if [ -n "$_FAN_USER_APP" ] && [ -z "${OES_FAN_POLICY:-}" ]; then
-    _FAN_WANT=0
-    log "[FAN] 检测到本机已有风扇管控在运行（$_FAN_USER_APP）⇒ 默认不接管（OES_FAN_POLICY=1 可强制）"
-elif [ "${CAP_NPU:-1}" = "0" ] && [ -z "${OES_FAN_POLICY:-}" ]; then
-    _FAN_WANT=0
-    log "[FAN] 非 A311D 全功能机型：默认不接管风扇策略（原厂/用户自带策略优先）"
-fi
-if [ "$_FAN_WANT" = "1" ] && [ -f "$T/fan/oes-fan.sh" ]; then
-    if install -m 0755 "$T/fan/oes-fan.sh" "$BASE/oes-fan.sh"; then
-        log "[FAN] 已安装 $BASE/oes-fan.sh"
-        _fanlog=/tmp/oes-fan-apply.log
-        if OES_FAN_SKIP_SELFTEST=1 sh "$BASE/oes-fan.sh" --apply >"$_fanlog" 2>&1; then
-            _fs=$(sh "$BASE/oes-fan.sh" status 2>/dev/null \
-                  | grep -E '内核触发点|厂商守护|开机守卫|VERDICT' | tr -s ' ' | tr '\n' ' ')
-            log "[FAN] 已接管：${_fs}"
-            mkdir -p /etc/oes-hwaccel 2>/dev/null
-            : > /etc/oes-hwaccel/fan.enable 2>/dev/null
-            oes_new /etc/oes-hwaccel/fan.enable
-        else
-            log "[FAN][注意] --apply 未完全成功（详见 $_fanlog）；该失败不影响 GPU/NPU/VPU"
-            tail -3 "$_fanlog" 2>/dev/null | sed 's/^/      /' >> "$LOG_FILE"
-        fi
-        mkdir -p "$STATE/src"
-        cp -f "$T/fan/oes-fan.sh" "$STATE/src/oes-fan.sh" 2>/dev/null
-    else
-        log "[FAN][注意] oes-fan.sh 安装失败，跳过风扇策略"
-    fi
-else
-    # ★ v4.9.0：默认不接管，但**仍然把脚本装上**，方便用户随时一键启用。
-    if [ -f "$T/fan/oes-fan.sh" ]; then
-        install -m 0755 "$T/fan/oes-fan.sh" "$BASE/oes-fan.sh" 2>/dev/null \
-            && log "[FAN] 已安装 $BASE/oes-fan.sh（★未接管，不覆盖用户策略）"
-        mkdir -p "$STATE/src"
-        cp -f "$T/fan/oes-fan.sh" "$STATE/src/oes-fan.sh" 2>/dev/null
-        log "[FAN] 如需启用 65/60 接管： sh $BASE/oes-fan.sh --apply && sh $BASE/oes-fan.sh --boot"
-        log "[FAN] （或下次安装前 touch /etc/oes-hwaccel/fan.enable）"
-    else
-        log "[FAN] 已跳过接管（包内缺 fan/oes-fan.sh）"
-    fi
-fi
-
+# [v6.3.0] 风扇控制已移除，改用独立「OES 风扇管控」App，本包不再接管热控/风扇。
 # =============================================================== 5. CLI / 探针 / udev
 log "[SYS] ---- CLI 与探针 ----"
 # v5.9.40：原来写 ${NPU_CAP:+oesnpu} 无论 0/1 都会装上 oesnpu（无 NPU 机型也会装），改按档位装
@@ -3828,7 +3792,6 @@ _au "vpu/dbguard.sh"           "$BASE/dbguard.sh"
 _au "vpu/cavfix/oes_vc1_cavfix.ko" "$BASE/cavfix/oes_vc1_cavfix.ko"
 _au "vpu/clkfix/oes_clkfix.ko" "$BASE/clkfix/oes_clkfix.ko"
 _au "vpu/oes-cavfix-load.sh"   "$BASE/oes-cavfix-load.sh"
-_au "fan/oes-fan.sh"           "$BASE/oes-fan.sh"
 _au "fnos/oes-fnos-hwaccel.sh" "$BASE/oes-fnos-hwaccel.sh"
 _au "gpu/oes-gpu-c.sh"         "$BIN/oes-gpu-c.sh"
 _au "gpu/oes-gpu-compute"      "$BASE/gpu/oes-gpu-compute"
@@ -3980,7 +3943,7 @@ log "[LOG] 本次安装完整日志已镜像到（重启后仍可查）：$PERSI
 #    若某次 reload 被跳过，systemctl 会一直提示 "unit file changed on disk"。
 systemctl daemon-reload 2>/dev/null || true
 
-# ② 固件软链最终校验（实测反馈：包只放 hevc/monet.bin，vencd 读 wave/monet.bin）
+# ② 固件软链最终校验（朋友实测反馈：包只放 hevc/monet.bin，vencd 读 wave/monet.bin）
 if [ -s "$BASE/hevc/monet.bin" ]; then
     mkdir -p "$BASE/wave" 2>/dev/null
     if [ ! -s "$BASE/wave/monet.bin" ]; then
@@ -4232,7 +4195,7 @@ oes_schedule_reboot() {
 # ═════════════════════════════════════════════════════════════════════════
 # ██ v5.9.18 GPU 增强段：真实利用率 + 频率开关 + 转码守护 █
 # ═════════════════════════════════════════════════════════════════════════
-# 背景（v5.9.18，参考用户合并版并做三处修正）：
+# 背景（v5.9.18，参考朋友合并版并做三处修正）：
 #  ① GPU 利用率：oes_faux_mali.ko 的 utilization_show() 恒返回 0（硬编码），
 #     面板永远显示 0%。新增 oes_mpgpu_real.ko 读 panfrost devfreq 的
 #     busy_time/total_time（与 simple_ondemand 同口径），200ms 采样 + 8s 窗
@@ -4244,7 +4207,7 @@ oes_schedule_reboot() {
 #  ④ 转码卡死守护：CMA 耗尽时 ffmpeg 僵死占内存，官方 cma-guard 只回收不清
 #     进程。**默认 DRYRUN=1 观察模式**，确认日志无误后手动关闭。
 #
-# 与用户版的三处差异（修正）：
+# 与朋友版的三处差异（修正）：
 #  A. guard 脚本漏安装（他的 if 永假）——本包显式 install 落盘；
 #  B. 增加 panfrost 在位守卫：renderD128 不在（厂商栈独占）的机器不做模块切换；
 #  C. modules-load.d 保留 faux（保证 /dev/mali0 一定存在），由 systemd 服务
@@ -4283,7 +4246,7 @@ if [ -n "$_g_dir" ] && [ -f "$_g_dir/oes_mpgpu_real.c" ]; then
             && _g_log "已备份 v5.9.17 faux 模块"
     fi
 
-    # ---- 2) 落盘全部增强载荷（含 guard 脚本，用户版漏了这行）----
+    # ---- 2) 落盘全部增强载荷（含 guard 脚本，朋友版漏了这行）----
     install -m 0644 "$_g_dir/oes_mpgpu_real.c" "$GBASE/src/" && _g_log "已安装模块源码"
     install -m 0644 "$_g_dir/oes_mpgpu_real.ko" "$GBASE/lib/" && _g_log "已安装预编译模块（8s 窗口，内核 $KVER）"
     install -m 0755 "$_g_dir/oes-mpgpu-switch.sh" "$GBASE/bin/" \
@@ -4384,7 +4347,7 @@ fi
 
 # =============================================================== 7. 本机能力 / 功能对照（v6.1.0）
 # 目的：装完不用翻几百行日志，一眼就知道「这台机器装上了什么、没装上什么、为什么」。
-# 这段同时是给用户的「体检单」——出问题只要回传 $BASE/etc/capabilities.txt + 这段。
+# 这段同时是给朋友的「体检单」——出问题只要回传 $BASE/etc/capabilities.txt + 这段。
 log "════════════════════ 本机能力 / 功能对照 ════════════════════"
 log "  机型       : ${MODEL:-未知}"
 log "  芯片家族   : ${SOC_FAM:-未知}   compatible=[$COMPAT]"
@@ -4424,6 +4387,50 @@ esac
 log "  状态面板   : /appui/oes-panel/status.json（飞牛前端 GPU/VPU 环数据源）"
 log "  能力矩阵   : $BASE/etc/capabilities.txt（回传此文件即可定位机型）"
 log "════════════════════════════════════════════════════════════════"
+
+
+
+# ===== [v6.3.0] 内置硬件全通检测：固化文件 + 升级自恢复 =====
+{
+    log "[HWCHECK] 固化硬件全通检测组件..."
+    _HB=/usr/local/oes-hwaccel/bin
+    _HP=/usr/local/oes-hwaccel/panel
+    mkdir -p "$_HB" "$_HP" /var/lib/oes-hwcheck-keep 2>/dev/null
+    for _hf in oes-hwcheck.py; do
+        [ -f "$T/bin/$_hf" ] && {
+            install -m 0755 "$T/bin/$_hf" "$_HB/$_hf" 2>/dev/null
+            cp -f "$T/bin/$_hf" /var/lib/oes-hwcheck-keep/$_hf 2>/dev/null
+        }
+    done
+    for _pf in oes-panel-server.py index.html app.js style.css; do
+        [ -f "$T/panel/$_pf" ] || continue
+        case "$_pf" in *.py) _pm=0755 ;; *) _pm=0644 ;; esac
+        install -m "$_pm" "$T/panel/$_pf" "$_HP/$_pf" 2>/dev/null
+        cp -f "$T/panel/$_pf" /var/lib/oes-hwcheck-keep/$_pf 2>/dev/null
+    done
+    ln -sf "$_HB/oes-hwcheck.py" /usr/local/bin/oes-hwcheck 2>/dev/null
+    if [ -f "$T/panel/oes-hwcheck-keep.sh" ]; then
+        install -m 0755 "$T/panel/oes-hwcheck-keep.sh" "$_HB/oes-hwcheck-keep.sh" 2>/dev/null
+        cp -f "$T/panel/oes-hwcheck-keep.sh" /var/lib/oes-hwcheck-keep/oes-hwcheck-keep.sh 2>/dev/null
+        cat > /etc/systemd/system/oes-hwcheck-keep.service <<'EOFU'
+[Unit]
+Description=OES hwcheck panel keep-alive (restore after fpk upgrade)
+After=network-online.target oes-panel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/oes-hwaccel/bin/oes-hwcheck-keep.sh
+
+[Install]
+WantedBy=multi-user.target
+EOFU
+        systemctl enable oes-hwcheck-keep.service >/dev/null 2>&1
+        cp -f "$T/panel/cmd-main-fixed" /var/lib/oes-hwcheck-keep/cmd-main-fixed 2>/dev/null
+        cp -f "$T/panel/manifest-fixed" /var/lib/oes-hwcheck-keep/manifest-fixed 2>/dev/null
+    fi
+    systemctl daemon-reload >/dev/null 2>&1
+    log "[HWCHECK] 已固化：检测面板 + 自恢复单元（报告目录 /vol1/1000/Download）"
+}
 
 # ★ v6.2.9：放在最末尾 —— 上面每一段都跑完了才排程重启。
 oes_schedule_reboot

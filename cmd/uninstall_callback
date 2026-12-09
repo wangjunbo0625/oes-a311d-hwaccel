@@ -432,6 +432,8 @@ rm -f /etc/systemd/system/oes-cavfix.service 2>/dev/null
 _try_rmmod oes_vc1_cavfix
 rm -f "$BASE/oes-cavfix-load.sh" 2>/dev/null
 rm -rf "$BASE/cavfix" 2>/dev/null
+# 6.3.1: GPU OpenCL 原生运行时（libMali），卸载一并清理
+rm -rf "$BASE/mali" 2>/dev/null
 log "[CAVFIX] 已回滚（VC-1 canvas LUT 修复模块已卸载）"
 
 # v4.1.0 vdec 时钟修复回滚（问题①：切清晰度整机卡死）
@@ -516,69 +518,7 @@ rm -f "$BASE/dbguard.sh" "$BASE/oes-fnos-hwaccel.sh" 2>/dev/null
 systemctl daemon-reload 2>/dev/null
 log "[DBGUARD/FNOS] 已回滚（PostgreSQL 本身不受影响，仍在 systemd 管理下）"
 
-# ---------------------------------------------------------------- 风扇策略回滚
-# v4.8.1：交回厂商 pwm-fancontrol 接管，并把 trip 写回本机原值。
-# ★★ v5.4.0 修正（卸载实测暴露）：
-#   旧写法以「oes-fan.sh --uninstall 的退出码」判定成败，但该函数末尾调用 show_status，
-#   而 show_status 的返回码语义是「OES 策略是否就位」（要求 policy=step_wise 且厂商守护
-#   **未**运行）—— 卸载后恰恰是「厂商接管、OES 策略已撤」⇒ 必然 rc=1。
-#   结果：每次卸载都误报 `[FAN][注意] oes-fan --uninstall 返回非 0`，而设备上风扇其实
-#   已完好交还（unit 为真实文件 + enabled + active）。退出码判据从根上是错的。
-#   ⇒ 改为**结果核验**：厂商 unit 必须是「真实常规文件（非 /dev/null 屏蔽软链）+ enabled + active」。
-#   ⇒ 无论何种原因不满足，一律执行兜底 unmask/enable/start —— ⛔ 绝不允许把厂商风扇守护
-#      留在「被屏蔽 / 未启用」状态（冷却失效会导致硬件不可逆损坏）。
-#   ⇒ 备份 $VBAK 只在**确认还原成功后**才删；兜底失败则保留，供下次重试。
-#      （oes-fan.sh 侧也已同步补 `return 0`，此处不依赖其退出码，双保险。）
-VUNIT=/etc/systemd/system/pwm-fancontrol.service
-VBAK="${VUNIT}.oes-orig"
-VSSVC=pwm-fancontrol.service
-_frc=-1
-if [ -x /usr/local/sbin/oes-fan.sh ]; then
-    OES_FAN_SKIP_SELFTEST=1 sh /usr/local/sbin/oes-fan.sh --uninstall >/dev/null 2>&1
-    _frc=$?
-    systemctl daemon-reload 2>/dev/null
-else
-    log "[FAN] 未发现 oes-fan.sh（设备可能未装过风扇策略或已回滚），仍执行结果核验"
-fi
-
-_fbad=""
-[ -f "$VUNIT" ] || _fbad="$_fbad unit缺失"
-[ -L "$VUNIT" ] && _fbad="$_fbad unit是屏蔽软链"
-systemctl is-enabled "$VSSVC" >/dev/null 2>&1 || _fbad="$_fbad 未enable"
-systemctl is-active  "$VSSVC" >/dev/null 2>&1 || _fbad="$_fbad 未active"
-
-if [ -z "$_fbad" ]; then
-    log "[FAN] 已还原（厂商 pwm-fancontrol 重新接管：enabled+active，trip 原值已写回）"
-    [ "$_frc" != "0" ] && [ "$_frc" != "-1" ] && \
-        log "[FAN] （oes-fan.sh 退出码=$_frc 系 show_status 语义所致，此处以结果为准，已判定为正常）"
-    rm -f "$VBAK" 2>/dev/null          # 还原已确认 ⇒ 备份功成身退
-else
-    log "[FAN][注意] 还原不完整（${_fbad# }）⇒ 执行兜底恢复"
-    if [ -f "$VBAK" ]; then
-        rm -f "$VUNIT" 2>/dev/null
-        cp -f "$VBAK" "$VUNIT" 2>/dev/null && log "[FAN] 已从备份强制恢复 $VUNIT"
-    fi
-    systemctl unmask "$VSSVC"  >/dev/null 2>&1
-    systemctl enable "$VSSVC"  >/dev/null 2>&1
-    systemctl daemon-reload    >/dev/null 2>&1
-    systemctl start  "$VSSVC"  >/dev/null 2>&1
-    sleep 1
-    if [ -f "$VUNIT" ] && [ ! -L "$VUNIT" ] && systemctl is-active --quiet "$VSSVC" 2>/dev/null; then
-        log "[FAN] ✅ 兜底成功：厂商风扇守护已恢复（is-active=$(systemctl is-active "$VSSVC" 2>/dev/null)）"
-        rm -f "$VBAK" 2>/dev/null
-    else
-        log "[FAN] ⛔️ 兜底后仍未恢复！请手动检查 $VUNIT 与 $VSSVC"
-        log "[FAN] ⛔️ ★ 风扇可能不转，存在过热风险；备份已保留在 $VBAK 以便重试"
-    fi
-fi
-
-# 本公司侧的风扇单元/脚本/状态目录（与厂商 pwm-fancontrol 无关，仅为 OES 自己的策略层）
-systemctl disable --now oes-fan.service 2>/dev/null
-rm -f /etc/systemd/system/oes-fan.service /usr/local/sbin/oes-fan.sh /usr/local/bin/oes-fan 2>/dev/null
-rm -f "$BASE/oes-fan.sh" 2>/dev/null
-rm -rf /var/lib/oes-fan 2>/dev/null
-systemctl daemon-reload 2>/dev/null
-
+# [v6.3.0] 风扇控制已移除，不再触碰厂商 pwm-fancontrol / 内核温控 trip。
 # VPU 硬编栈回滚（v3.8.0：oes_venc_m2m + oes-vencd）
 # ⚠️ 必须先停守护进程再 rmmod：守护进程持有 /dev/amvenc_avc 会话，
 #    模块在用计数为 1，先 rmmod 会失败；且会话关闭会触发厂商 release 缺陷，

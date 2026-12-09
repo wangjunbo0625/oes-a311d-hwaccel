@@ -5,11 +5,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# /vol1 是数据盘（btrfs on dm-raid），开机约 2.5 分钟才挂载。
+# unix socket 必须建在「已挂载」的真实路径上：若服务早于挂载启动，
+# makedirs 会在根分区的同名目录建 socket，挂载后被遮蔽 ⇒ nginx 连到孤儿
+# socket ⇒ 页面 Bad Gateway（2026-12-09 实测）。
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 90); do mount | grep -q " /vol1 " && break; sleep 2; done'
+ExecStartPre=-/bin/rm -f /vol1/@appcenter/trim.hwaccel-a311d/app.sock
 ExecStart=/usr/bin/python3 /usr/local/oes-hwaccel/panel/oes-panel-server.py
 Environment=OES_PANEL_PORT=9099
 Environment=OES_PANEL_WEB=/usr/local/oes-hwaccel/panel
-Restart=on-failure
-RestartSec=5
+# 面板只是状态展示，崩了必须自愈（否则应用中心显示「未启动」且没有打开按钮）
+Restart=always
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

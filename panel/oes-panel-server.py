@@ -19,9 +19,17 @@
 端口默认 9099；飞牛 nginx 通过 /oes-panel-api/ 反代到本服务 /api/。
 """
 import os, re, time, json, glob, socket, threading, collections, subprocess
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+import socketserver
 
 PORT = int(os.environ.get('OES_PANEL_PORT', '9099'))
+APPNAME = 'trim.hwaccel-a311d'
+APP_PREFIX = '/app/' + APPNAME + '/panel'
+APPDEST = os.environ.get('TRIM_APPDEST') or '/vol1/@appcenter/' + APPNAME
+APP_SOCK = os.path.join(APPDEST, 'app.sock')
+CHECK_SCRIPT = '/usr/local/oes-hwaccel/bin/oes-hwcheck.py'
+REPORT_FILE = '/vol1/1000/Download/OES硬件全通检测报告.txt'
+_check_state = {'running': False, 'done': False, 'ts': 0, 'result': None, 'error': ''}
 WEBDIR = os.environ.get('OES_PANEL_WEB', '/usr/local/oes-hwaccel/panel')
 # 同源 JSON 数据通道（v5.9.31）
 # 飞牛会监视 /usr/trim/www，任何改动都会触发整站回滚 + nginx 重启，所以不能写 www。
@@ -90,7 +98,7 @@ GPU_MAX_HZ = 800000000   # OPP 最高档 799999987
 GPU_MIN_HZ = 285714281   # OPP 最低档 285714281
 
 # v5.9.39：GPU「占用」不能只看频率档位。
-# 事故（用户机 fnOS 1.2.1102）：相册识别跑 NPU，NPU/GPU/VPU 共享电源域被拉到
+# 事故（朋友机 fnOS 1.2.1102）：相册识别跑 NPU，NPU/GPU/VPU 共享电源域被拉到
 # 满频，原生 libhwinfo 按「当前频率÷满频」算出 100%，但 lsof /dev/dri/renderD128
 # 与 /dev/mali0 全空 —— GPU 核心根本没在算，界面却显示 GPU 100%。
 # 判据：没有任何进程持有 GPU 节点 ⇒ 真实占用必须是 0，频率再高也不算占用。
@@ -579,6 +587,89 @@ def status():
     }
 
 
+
+# ===== [v6.3.0] GitHub Releases 版本检查（参照 AdGuard 的 ⟳ 更新提示） =====
+REPO_RELEASE_API = 'https://api.github.com/repos/wangjunbo0625/oes-a311d-hwaccel/releases/latest'
+_update_cache = {'ts': 0, 'data': None}
+UPDATE_TTL = 300  # 5 分钟缓存，避免频繁打 GitHub API
+
+
+def local_version():
+    # 权威来源：安装/升级时写入的 VERSION 文件；manifest 仅作兜底
+    # （/var/apps/<app>/manifest 可能是历史版本留下的陈旧副本，不可信）
+    for _p in ['/usr/local/oes-hwaccel/VERSION',
+               '/vol1/@appcenter/trim.hwaccel-a311d/VERSION',
+               '/var/apps/trim.hwaccel-a311d/manifest',
+               '/vol1/@appcenter/trim.hwaccel-a311d/manifest']:
+        try:
+            with open(_p, encoding='utf-8', errors='ignore') as _f:
+                _txt = _f.read()
+        except Exception:
+            continue
+        if _p.endswith('VERSION'):
+            _s = _txt.strip()
+            if _s:
+                return _s
+        else:
+            _m = re.search(r'^\s*version="([^"]+)"', _txt, re.M)
+            if _m:
+                return _m.group(1)
+    return ''
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in re.findall(r'\d+', v)[:3])
+    except Exception:
+        return (0,)
+
+
+def check_update(force=False):
+    now = time.time()
+    if not force and _update_cache['data'] is not None and now - _update_cache['ts'] < UPDATE_TTL:
+        data = dict(_update_cache['data'])
+    else:
+        data = None
+        try:
+            _r = subprocess.run(
+                ['curl', '-sS', '-m', '12',
+                 '-H', 'Accept: application/vnd.github+json',
+                 '-H', 'User-Agent: oes-panel',
+                 REPO_RELEASE_API],
+                capture_output=True, text=True, timeout=15)
+            raw = (_r.stdout or '').strip()
+            if not raw:
+                raise ValueError('网络不通或超时（GitHub 无响应）')
+            try:
+                rel = json.loads(raw)
+            except Exception:
+                raise ValueError('GitHub 返回异常内容（可能触发限流）')
+            if not isinstance(rel, dict):
+                raise ValueError('GitHub 返回格式异常')
+            if not rel.get('tag_name'):
+                raise ValueError(str(rel.get('message') or 'GitHub 未返回版本信息'))
+            tag = rel.get('tag_name', '')
+            data = {
+                'latest': tag.lstrip('v'),
+                'tag': tag,
+                'url': rel.get('html_url', ''),
+                'notes': (rel.get('body') or '')[:2000],
+                'published_at': rel.get('published_at', ''),
+                'error': '',
+            }
+            _update_cache.update(ts=now, data=data)
+        except Exception as ex:
+            if isinstance(ex, ValueError):
+                _msg = str(ex)
+            else:
+                _msg = '无法连接 GitHub（%s）' % type(ex).__name__
+            data = {'latest': '', 'tag': '', 'url': '', 'notes': '',
+                    'published_at': '', 'error': _msg}
+    data['current'] = local_version()
+    data['need_update'] = (bool(data.get('latest'))
+                           and _ver_tuple(data['latest']) > _ver_tuple(data['current']))
+    return data
+
+
 class H(BaseHTTPRequestHandler):
     server_version = 'oes-panel/2.0'
 
@@ -596,8 +687,64 @@ class H(BaseHTTPRequestHandler):
         self.send_header('Content-Length', '0')
         self.end_headers()
 
-    def do_GET(self):
+    def _norm(self):
+        """兼容飞牛网关 /app/trim.hwaccel-a311d/panel/... 前缀与直连路径。"""
         p = self.path.split('?')[0]
+        if p.startswith(APP_PREFIX):
+            p = p[len(APP_PREFIX):] or '/'
+        elif p.startswith('/app/' + APPNAME):
+            p = p[len('/app/' + APPNAME):] or '/'
+        return p
+
+    def _send(self, code, ctype, data):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self._cors()
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        p = self._norm()
+        # GitHub Releases 版本检查
+        if p == '/api/update/check':
+            force = 'force=1' in self.path
+            self._send(200, 'application/json; charset=utf-8',
+                       json.dumps(check_update(force), ensure_ascii=False).encode())
+            return
+        # 硬件全通检测：查询状态/结果
+        if p == '/api/hwcheck':
+            self._send(200, 'application/json; charset=utf-8',
+                       json.dumps(_check_state, ensure_ascii=False).encode())
+            return
+        # 下载检测报告（txt）
+        if p == '/api/hwcheck/report':
+            try:
+                # v6.3.1：优先用本轮检测的内存结果（旧版 --json 不落盘，
+                # 直接读文件会让用户永远下到历史旧报告）；顺手回写文件。
+                _res = (_check_state.get('result') or {})
+                _txt = _res.get('report') or ''
+                if _txt:
+                    data = _txt.encode('utf-8')
+                    try:
+                        with open(REPORT_FILE, 'wb') as _f:
+                            _f.write(data)
+                    except Exception:
+                        pass
+                else:
+                    data = open(REPORT_FILE, 'rb').read()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Disposition',
+                                 'attachment; filename="OES-hwcheck-report.txt"')
+                self._cors()
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as ex:
+                self._send(404, 'text/plain; charset=utf-8',
+                           ('报告尚未生成: %s' % ex).encode('utf-8'))
+            return
         if p in ('/api/status', '/oes-panel-api/status', '/api/status/'):
             body = json.dumps(status()).encode()
             self.send_response(200)
@@ -630,6 +777,41 @@ class H(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
 
+    def do_POST(self):
+        p = self._norm()
+        if p == '/api/hwcheck/run':
+            if _check_state['running']:
+                self._send(200, 'application/json; charset=utf-8',
+                           json.dumps({'started': False, 'reason': 'busy'}, ensure_ascii=False).encode())
+                return
+            _check_state.update(running=True, done=False, ts=int(time.time()),
+                                result=None, error='')
+            def _worker():
+                try:
+                    rc, out = subprocess.getstatusoutput(
+                        'timeout 300 /usr/bin/python3 ' + CHECK_SCRIPT + ' --json')
+                    if rc == 0 and out.strip().startswith('{'):
+                        _check_state['result'] = json.loads(out)
+                    else:
+                        _check_state['error'] = ('rc=%s %s' % (rc, out[:300]))
+                except Exception as ex:
+                    _check_state['error'] = str(ex)
+                finally:
+                    _check_state['running'] = False
+                    _check_state['done'] = True
+                    _check_state['ts'] = int(time.time())
+            threading.Thread(target=_worker, daemon=True).start()
+            self._send(200, 'application/json; charset=utf-8',
+                       json.dumps({'started': True}, ensure_ascii=False).encode())
+            return
+        self.send_response(404); self.end_headers()
+
+
+class UnixThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+
+
 class DualStackServer(ThreadingHTTPServer):
     """IPv4 + IPv6 双栈监听（飞牛页面走 IPv6 访问本机时也能取到数据）"""
     address_family = socket.AF_INET6
@@ -646,5 +828,20 @@ class DualStackServer(ThreadingHTTPServer):
 if __name__ == '__main__':
     ensure_channel()
     threading.Thread(target=vpu_sampler, daemon=True).start()
+    # 飞牛桌面内嵌通道：unix socket（nginx /app/trim.hwaccel-a311d/panel → 本服务）
+    try:
+        import os as _os
+        _os.makedirs(APPDEST, exist_ok=True)
+        try:
+            _os.unlink(APP_SOCK)
+        except OSError:
+            pass
+        usrv = UnixThreadingHTTPServer(APP_SOCK, H)
+        _os.chmod(APP_SOCK, 0o666)
+        threading.Thread(target=usrv.serve_forever, daemon=True).start()
+        print('hwaccel panel gateway socket ready:', APP_SOCK, flush=True)
+    except Exception as e:
+        print('unix socket unavailable:', e, flush=True)
     srv = DualStackServer(('::', PORT), H)
+    print('hwaccel panel listening on ::%d' % PORT, flush=True)
     srv.serve_forever()
