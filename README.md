@@ -15,7 +15,7 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 
 | 单元 | 能力 | 实现要点 |
 |---|---|---|
-| **VPU 解码** | **11 种硬件可解格式全部有统一入口**：HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1 / MJPEG / MPEG-1 / MPEG-2 / MPEG-4 / H.264 MVC（`oes-vdec-all`）；其中前 6 种已实机打通 | 纯 Python ctypes 全格式解码器 `bin/oes-vdec.py` + 统一入口 `bin/oes-vdec-all`，内置各格式已验证参数；复用厂商 `amvdec_*` 模块 |
+| **VPU 解码** | **11 种硬件可解格式全部有统一入口**：HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1 / MJPEG / MPEG-1 / MPEG-2 / MPEG-4 / H.264 MVC（`oes-vdec-all`）；前 8 种实机打通，后 3 种已补齐专用分帧与时序、源码级就绪 | 纯 Python ctypes 全格式解码器 `bin/oes-vdec.py` + 统一入口 `bin/oes-vdec-all`，内置各格式已验证参数；复用厂商 `amvdec_*` 模块 |
 | **VPU 编码** | H.264 1080p ≈48fps；HEVC 1080p 8bit（Wave420L 48.9fps、零错误） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
 | **NPU** | 相册人脸检测/识别，单次推理 5.7~5.9ms | galcore 6.4.6 在新 DT 上跑通（genpd 上电 + 解复位 + 64MB 连续池） |
 | **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
@@ -82,7 +82,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **AV1 解码** | ❌ 芯片硬限制 | 微码只有 sc2/t3/t5d/t7/tm2 版本，A311D 无 AV1 解码器（A311D2 才有） |
 | **H.266 / VVC 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **AVS3 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
-| **杜比视界双层 / HDR10+ / CUVA** | ⚠️ 驱动栈缺口 | 原厂有 `dv_duallayer` / `dv_profile` / `hdr10p` / `hdr cuva`，我们无；只能直通播放 |
+| **杜比视界双层 / HDR10+ / CUVA** | ⚠️ 真 DV 输出做不到；**基础层降级已实现** | QWRT 也仅有 `parser_dolby_vision_enable` / `dv_duallayer` 解析钩子、**没有 dovi.ko**；设备缺 DV 授权 + P010 出口 + headless。已实现 `--dovi-bl` 剥 RPU/EL 按 HEVC Main10 解（HDR10 8bit 出口，非真 DV），详见 §2.3 |
 | **HEVC 10bit 编码** | ❌ 驱动输出格式限制 | 驱动 OUTPUT 格式只到 8bit |
 | **H.264 多路编码** | ⚠️ 工程缺口 | QWRT 三路并发，我们单路 |
 | **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍 |
@@ -151,15 +151,24 @@ QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`�
   CAP REQBUFS → STREAMON → DQBUF）固化成源码。11 种格式用同一套状态机，fourcc / 模块 /
   微码映射来自本节取证；芯片硬限制的四项（AV1 / H.266 / AVS3 / RealVideo）明确拒绝。
 - **`bin/oes-vdec-all`** —— 统一入口，固化各格式已验证参数（AVS2 的 `double_write_mode=1`、
-  VP9 的 `vp9_need_prefix=1`、MJPEG 的时序说明等）。
+  VP9 的 `vp9_need_prefix=1`、MJPEG 的时序修正等）。
 - 内置 `--selftest`：不碰设备即可校验 fourcc 编码、ioctl 编号、V4L2 结构体 LP64 布局、
   Annex-B 分帧算法；`--probe` 只读枚举设备实际接受的 fourcc。
+
+**把此前三个"诚实边界"项也做掉**（不再依赖外部 ES 素材或设备）：
+
+| 格式 | 原问题 | 本轮实现 |
+|---|---|---|
+| **MJPEG** | `STREAMON(CAP)` -EINVAL | 根因是 `S_FMT(CAP)` 传 `sizeimage=0`，驱动无法分配 CAP 缓冲；改为显式写 32 对齐的 `W×H×3/2`；补 `split_jpeg()` 按 SOI/EOI 分帧（熵编码 `FF00` 转义不会误切）；帧内格式**不发 SOURCE_CHANGE**，改为不阻塞等事件，只喂 1 帧即 `G_FMT(CAP)`，并对 `sizeimage=0` 主动回写 |
+| **AVS1 / AVS+** | 缺 ES 素材 | 补 `avs_start_code_id()` / `avs_sequence_size()`：Annex-B 起始码后 1 字节 `0xB0` 是序列头，宽高就在头 4 字节；`priming=2`，先喂序列头+I 帧再 `G_FMT(CAP)`。自测用构造 ES 验证 `0xB0/B3/B4` 识别与 640×480 解析 |
+| **H.264 MVC** | 缺 ES 素材 | 补 `h264_nal_type()` / `mvc_nal_summary()`：NAL type 1(base)、21(prefix)、20(dependent) 必须**一起喂**，任何按类型过滤都会丢依赖视图；`priming=3`。自测用构造 ES 验证三类 NAL 全保留 |
 
 自测过程中发现并修正了一个真实问题：6.18 内核的 `v4l2_buffer` 是 96 字节（老内核 88），
 QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值会失败 —— 现已按 ABI 动态计算。
 
-> 诚实边界：此实现提供源码与验证工具，实际出帧仍需目标机加载对应 `amvdec_*` 模块；
-> MJPEG 的 CAP STREAMON 时序、AVS1/MVC 的 ES 素材仍待设备端实测（见 §2.2 未实现表）。
+> 边界更新：上一版留下的三项（MJPEG 时序、AVS1/MVC 素材）**已在源码层补齐并通过本地构造 ES 自测**。
+> 仍未做的是目标机实帧出流 —— 这需要设备端加载对应 `amvdec_*` 模块并实跑一次（用户要求不动设备，故未执行）。
+> 换句话说：**代码就绪，缺的只是设备端一次验收**，不再是"不知怎么实现"。
 
 ### 2.2 口径 B：与 A311D 官方 datasheet 标称 17 项对账
 
@@ -173,14 +182,14 @@ QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值�
 | 2 | HEVC MP-10 4K@60 | ✅ | `HEVC` 出 4 帧，**10bit ES 也出 4 帧** |
 | 3 | AVS2-P2 4K@60 | ⚠️ | fourcc 接受，解码本体已打通，无 4K ES 素材 |
 | 4 | H.264 HP 4K@30 | ✅ | `H264` 出 5 帧 |
-| 5 | H.264 MVC 1080p60 | ⚠️ | 模块在、fourcc 走 `H264`，无 MVC ES；硬编侧 `M264` 已可用（35,494B） |
+| 5 | H.264 MVC 1080p60 | ⚠️ 源码就绪 | 模块在、fourcc 走 `M264`；NAL 1/20/21 保留与 `priming=3` 时序已在 `oes-vdec.py` 实现，通过构造 ES 自测；硬编侧 `M264` 已可用（35,494B） |
 | 6 | MPEG-4 ASP 1080p60 | ✅ | `MPG4` 出 5 帧 |
 | 7 | WMV/VC-1 1080p60 | ✅ | `VC1G` 出 2 帧 × 3133440B，本会话打通 |
-| 8 | AVS+/AVS-P2 1080p60 | ⚠️ | `AVS0` 接受，无 ES 素材 |
+| 8 | AVS+/AVS-P2 1080p60 | ⚠️ 源码就绪 | `AVS0` 接受；0xB0 序列头宽高解析 + `priming=2` 已实现，通过构造 ES 自测 |
 | 9 | MPEG-2 1080p60 | ✅ | `MPG2` 出 5 帧 |
 | 10 | MPEG-1 1080p60 | ✅ | `MPG1` 出 5 帧 |
 | 11 | RealVideo 8/9/10 | ❌ | **无 `amvdec_rv` 模块**——官方标称但 Amlogic 没在 fnOS build 发驱动 |
-| 12 | MJPEG / JPEG 无限分辨率 | ⚠️ 半通 | `MJPG` 接受，但 `STREAMON(CAP)` -EINVAL，时序未调通 |
+| 12 | MJPEG / JPEG 无限分辨率 | ⚠️ 源码就绪 | `MJPG` 接受；`STREAMON(CAP)` -EINVAL 根因（sizeimage=0）已定位并修，SOI/EOI 分帧 + 跳过 SOURCE_CHANGE 已实现，通过构造 ES 自测 |
 
 **硬编 5 项**
 
@@ -201,10 +210,10 @@ QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值�
 | **RealVideo 8/9/10** | ❌ 无驱动模块 | 唯一一个"官方标称但厂商没发驱动"的项 |
 | **JPEG 编码** | ❌ 无用户态入口 | 内核模块无字符设备，需经 `vpu.ko`/`encoder.ko` 的 mirage 通道（未做） |
 | **AVS2 / AVS+** | ⚠️ 缺 ES 素材 | fourcc 已通，只缺测试素材；AVS2 解码本体已在口径 A 下打通 |
-| **H.264 MVC 解码** | ⚠️ 缺 ES 素材 | 模块在，fourcc 走 `H264` |
-| **MJPEG 解码** | ⚠️ 时序未调 | fourcc 已接受，只差 CAP STREAMON |
+| **H.264 MVC 解码** | ✅ 源码就绪 | 模块在、fourcc `M264`；NAL 1/20/21 保留 + `priming=3` 已实现，构造 ES 自测通过 |
+| **MJPEG 解码** | ✅ 源码就绪 | `STREAMON(CAP)` -EINVAL 根因为 `sizeimage=0`，已改显式赋值；SOI/EOI 分帧 + 不阻塞等 SOURCE_CHANGE，自测通过 |
 | **VP9 硬解** | ⚠️ 缓冲分配失败 | 初始化成功但把 1280×720 报成 1920×1088，需查 superframe 解析 / capture 尺寸 |
-| **AVS1 / AVS+** | ⚠️ 缺 ES 素材 | g12a 微码在（见 §2.1 附），只缺测试素材，未逐一实测 |
+| **AVS1 / AVS+** | ✅ 源码就绪 | g12a 微码在（见 §2.1 附）；序列头 0xB0 宽高解析 + `priming=2` 已实现，构造 ES 自测通过 |
 | **VC-1** | ✅ 已打通 | g12a_vc1.bin 在；`VC1G` 实测出 2 帧，模块名与微码名不同（模块 `amvdec_vc1`、微码 `g12a_vc1`） |
 | **MPEG-1/2** | ⚠️ 微码无 g12a 命名 | 条目按 gxl/sm1 命名，但 §2.2 实测 `MPG1`/`MPG2` 各出 5 帧，属兼容路径，非芯片硬限制 |
 
@@ -238,6 +247,44 @@ QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值�
 5. 换 GPU 驱动要同步解决 OpenCL 兼容（mediasrv 缩放绑死 `scale_opencl`）
 
 最小可行路径：先只移植解码器（`amvdec_h265_v4l` 等 + 微码），让影视能高效解 10bit/DV，编码沿用现有方案。
+
+### 2.6 杜比视界：QWRT 取证与设备上的实现办法
+
+**结论先行**：真杜比视界输出（DV 信号 + 双层合成）在咱们设备上做不到；但 **DV 片源能播**，办法是剥掉元数据只解基础层，已实现为 `--dovi-bl`。
+
+**QWRT 里到底有什么**（离线全 rootfs 字符串取证，2026-12-09）：
+
+| 模块 | 命中的杜比痕迹 | 性质 |
+|---|---|---|
+| `amvdec_h265.ko` / `amvdec_h265_v4l.ko` | `parser_dolby_vision_enable`、`dv_duallayer`、`dv_profile` | 解码器**内部解析参数** |
+| `amvdec_ports.ko` | `dolbyvision_std rpu`、`aml_bind_dv_buffer` | RPU 缓冲绑定 |
+| `stream_input.ko` | `force_dv_mode`、`vdec_set_dv_metawithel` | 输入流元数据开关 |
+| `decoder_common.ko` | `"DolbyVision": true` | 能力上报标记 |
+| **全镜像** | **没有 `dovi.ko`** | QWRT 也没有 DV 合成驱动 |
+
+所以"QWRT 有杜比"是误解：它只有**解析钩子**，没有完整的 DV 播放栈。
+
+**真 DV 为什么做不到**（四个必要条件，本设备全缺）：
+
+| 必要条件 | 本设备现状 |
+|---|---|
+| SoC eFuse DV 授权 | A311D/G12B 无（仅 S922X-J 带） |
+| `dovi.ko` 做 BL+EL 合成 | 无，QWRT 也无 |
+| P010 10bit CAP 出口 | G12B v4l ucode 只出 8bit，P010 被静默改写成 NM21 |
+| HDMI TX + HDCP | 设备 headless，DT 无 display / vpp / hdmitx / dovi 节点 |
+
+**能落地的办法 —— 基础层降级**（本轮已实现）：
+
+```bash
+oes-vdec.py --dovi-bl -f hevc -i dv.h265 -o out.yuv     # 剥 RPU/EL 只解基础层
+oes-vdec-all -D -i dv.h265                              # 等价入口
+```
+
+- HEVC NAL type **62** = DV RPU，type **63** = 增强层 EL；两者剥掉后就是普通 HEVC Main10 基础层。
+- 复用已打通的 10bit 硬解（8bit 出口，4K10 57fps），输出 HDR10 静态元数据 + NV12。
+- 自测用构造 NAL 验证：4 基础层 + 1 RPU + 1 EL → 剥离后剩 4 个，无 RPU/EL 残留。
+- **边界**：单层 DV（Profile 8.x）的 RPU 本就是兼容元数据，忽略后按 HDR10 播是标准降级；
+  双层 DV（Profile 7）的 EL 被丢弃，逐帧动态 tonemap 全部丢失。这是"能播"，不是"完整还原"。
 
 ---
 

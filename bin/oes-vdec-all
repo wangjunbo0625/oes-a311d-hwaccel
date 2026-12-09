@@ -10,6 +10,7 @@
 #   oes-vdec-all --selftest                   本地自测（不碰设备）
 #   oes-vdec-all --probe [DEV]                只读枚举设备 fourcc
 #   oes-vdec-all -f hevc -i in.h265 [-o out.yuv] [-W 1280] [-H 720]
+#   oes-vdec-all -D -i dv.h265             杜比视界降级：剥 RPU/EL，只解基础层
 #
 # 支持的格式（-f）：
 #   hevc h264 vp9 vc1 avs2 avs1 mjpeg mpeg1 mpeg2 mpeg4 mvc
@@ -41,9 +42,10 @@ H=720
 DEV=${OES_DEV:-/dev/video26}
 FRAMES=0
 QUIET=0
+DOVI_BL=0
 
 usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-while getopts "f:i:o:W:H:d:n:qh" a; do
+while getopts "f:i:o:W:H:d:n:qDh" a; do
   case $a in
     f) FMT=$OPTARG ;;
     i) IN=$OPTARG ;;
@@ -53,6 +55,7 @@ while getopts "f:i:o:W:H:d:n:qh" a; do
     d) DEV=$OPTARG ;;
     n) FRAMES=$OPTARG ;;
     q) QUIET=1 ;;
+    D) DOVI_BL=1 ;;     # 杜比基础层降级：剥 RPU/EL，按 HEVC Main10 解
     *) usage ;;
   esac
 done
@@ -60,6 +63,9 @@ done
 [ -n "$FMT" ] || usage
 [ -n "$IN" ] || die "缺 -i 输入裸流"
 [ -r "$IN" ] || die "读不到输入: $IN"
+if [ "$DOVI_BL" = 1 ]; then
+  FMT=hevc    # DV 基础层一定是 HEVC Main10；剥元数据后走 hevc 路径
+fi
 
 # ---- 各格式已验证参数固化（DW=double_write_mode, META=metadata_config_flag）
 DW=0
@@ -71,11 +77,11 @@ case "$FMT" in
   vp9)   NEED_MOD=amvdec_vp9_v4l ;;     # OES_DEV 侧 vpu-load.sh 已置 vp9_need_prefix=1
   vc1)   NEED_MOD=amvdec_vc1_v4l ;;     # 本 BSP 有已知 Oops，需调用方确认风险
   avs2)  NEED_MOD=amvdec_avs2_v4l; DW=0x1 ;;   # double_write_mode=1 是打通关键
-  avs1)  NEED_MOD=amvdec_mavs_v4l ;;
-  mjpeg) NEED_MOD=amvdec_mmjpeg_v4l ;;  # CAP STREAMON 时序待调，可能失败
+  avs1)  NEED_MOD=amvdec_mavs_v4l ;;     # 0xB0 序列头解析 + 先喂 2 帧
+  mjpeg) NEED_MOD=amvdec_mmjpeg_v4l ;;  # SOI/EOI 分帧 + CAP sizeimage 显式赋值 + 不等 SOURCE_CHANGE
   mpeg1|mpeg2) NEED_MOD=amvdec_mmpeg12_v4l ;;
   mpeg4) NEED_MOD=amvdec_mmpeg4_v4l ;;
-  mvc)   NEED_MOD=amvdec_h264mvc ;;     # 解码缺 ES，硬编侧 M264 可用
+  mvc)   NEED_MOD=amvdec_h264mvc ;;     # NAL 1/20/21 必须一起喂，不能过滤依赖视图
   av1|h266|avs3|rv|realvideo)
     die "$FMT 是芯片硬限制（微码无 g12a/g12b），硬件做不到" ;;
   *) die "未知格式: $FMT（用 --list 查看）" ;;
@@ -92,6 +98,7 @@ ARGS=( -f "$FMT" -i "$IN" -W "$W" -H "$H" --dev "$DEV" --dw "$DW" --meta "$META"
 [ -n "$OUT" ] && ARGS+=( -o "$OUT" )
 [ "$FRAMES" != 0 ] && ARGS+=( --frames "$FRAMES" )
 [ "$QUIET" = 1 ] && ARGS+=( -q )
+[ "$DOVI_BL" = 1 ] && ARGS+=( --dovi-bl )
 
-echo "硬解: fmt=$FMT  dev=$DEV  ${W}x${H}  DW=$DW  module=$NEED_MOD"
+echo "硬解: fmt=$FMT  dev=$DEV  ${W}x${H}  DW=$DW  module=$NEED_MOD  dovi-bl=$DOVI_BL"
 ( cd "$HERE" && exec "$PY" ./oes-vdec.py "${ARGS[@]}" )

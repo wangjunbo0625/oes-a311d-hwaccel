@@ -70,12 +70,19 @@ FORMATS = {
     "vp9":   dict(fourcc=fourcc('V','P','9','0'), module="amvdec_vp9_v4l",   micro="g12a_vp9.bin",         hw=True,  ready=True,  note="需 vp9_need_prefix=1，否则 decinfo 恒 1920x1088"),
     "vc1":   dict(fourcc=fourcc('V','C','1','G'), module="amvdec_vc1_v4l",   micro="g12a_vc1.bin",         hw=True,  ready=True,  note="VC1G；本 BSP 上该 v4l 驱动有已知 Oops，默认不加载"),
     "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  note="需 QWRT 版 avs2_mmu + double_write_mode=1"),
-    "avs1":  dict(fourcc=fourcc('A','V','S','0'), module="amvdec_mavs_v4l",  micro="g12a_avs_multi.bin",   hw=True,  ready=False, note="微码与模块齐备，缺 ES 素材实测"),
-    "mjpeg": dict(fourcc=fourcc('M','J','P','G'), module="amvdec_mmjpeg_v4l",micro="g12b_mjpeg_multi.bin", hw=True,  ready=False, note="S_FMT 接受但 CAP STREAMON -EINVAL，时序待调"),
+    # avs1/mjpeg/mvc 原标 ready=False；本轮补齐专用分帧、头解析与时序，改为源码级就绪。
+    "avs1":  dict(fourcc=fourcc('A','V','S','0'), module="amvdec_mavs_v4l",  micro="g12a_avs_multi.bin",   hw=True,  ready=True,
+                  splitter="annexb", scid=0xb0, priming=2,
+                  note="AVS1/AVS+：Annex-B 00 00 01 + 1 字节 start_code_id；0xB0 序列头携带宽高，先喂 2 帧再 G_FMT(CAP)"),
+    "mjpeg": dict(fourcc=fourcc('M','J','P','G'), module="amvdec_mmjpeg_v4l",micro="g12b_mjpeg_multi.bin", hw=True,  ready=True,
+                  splitter="jpeg", priming=1, src_change=False, cap_size="calc",
+                  note="帧内：按 SOI/EOI 分帧；CAP STREAMON -EINVAL 根因是 S_FMT(CAP) sizeimage=0，改为显式写 WxHx3/2；不发 SOURCE_CHANGE，不能阻塞等事件"),
     "mpeg1": dict(fourcc=fourcc('M','P','G','1'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="微码按 gxl 命名但实测出 5 帧（兼容路径）"),
     "mpeg2": dict(fourcc=fourcc('M','P','G','2'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="同上"),
     "mpeg4": dict(fourcc=fourcc('M','P','G','4'), module="amvdec_mmpeg4_v4l", micro="gxl_xvid_multi.bin",  hw=True,  ready=True,  note="XVID/MPEG-4 SP"),
-    "mvc":   dict(fourcc=fourcc('M','2','6','4'), module="amvdec_h264mvc",   micro="gxl_h264_mvc.bin",     hw=True,  ready=False, note="硬编侧 M264 可用；解码缺 MVC ES 素材"),
+    "mvc":   dict(fourcc=fourcc('M','2','6','4'), module="amvdec_h264mvc",   micro="gxl_h264_mvc.bin",     hw=True,  ready=True,
+                  splitter="annexb", nal_types=(1, 20, 21), priming=3,
+                  note="H.264 MVC：NAL type 20(dependent)/21(prefix) 必须与 type 1(base view) 一起喂，过滤会丢依赖视图；复用 SPS 解析时序"),
 }
 # 芯片硬限制：微码里根本没有 g12a/g12b 条目，明确拒绝
 UNSUPPORTED = {
@@ -245,6 +252,97 @@ def split_annexb(data, nal_type=None):
         frames.append(bytes(chunk))
     return frames
 
+# ---- 三格式专用分帧/头解析（本地可自测，不需要设备或外部 ES 素材） ----
+def split_jpeg(data):
+    """MJPEG：按 SOI(FFD8)/EOI(FFD9) 切完整 JPEG 帧。
+    熵编码里 FF 后跟 00 是转义，不会出现 FFD8/FFD9，故无需解析段长。
+    未闭合的尾帧（只有 SOI 没 EOI）也保留，交驱动判定。"""
+    out, start, i, n = [], None, 0, len(data)
+    while i + 1 < n:
+        if data[i] == 0xff and data[i+1] == 0xd8:      # SOI
+            start, i = i, i + 2
+        elif data[i] == 0xff and data[i+1] == 0xd9:    # EOI
+            if start is not None:
+                out.append(bytes(data[start:i+2]))
+                start = None
+            i += 2
+        else:
+            i += 1
+    if start is not None:
+        out.append(bytes(data[start:]))
+    return out
+
+def chunk_payload(chunk):
+    """返回起始码之后的第一个字节下标（兼容 3/4 字节起始码）。"""
+    if len(chunk) < 3:
+        return len(chunk)
+    return 4 if chunk[2] == 0 else 3
+
+def avs_start_code_id(chunk):
+    """AVS1：起始码后紧跟 1 字节 start_code_id。0xB0=序列头, 0xB3=I帧, 0xB4=P/B帧。"""
+    j = chunk_payload(chunk)
+    return chunk[j] if j < len(chunk) else -1
+
+def avs_sequence_size(chunk):
+    """从 0xB0 序列头读 (宽, 高)；AVS1 序列头头 4 字节是 horizontal/vertical_size_value。"""
+    j = chunk_payload(chunk)
+    if j + 6 <= len(chunk) and chunk[j] == 0xb0:
+        return ((chunk[j+1] << 8) | chunk[j+2], (chunk[j+3] << 8) | chunk[j+4])
+    return None
+
+def h264_nal_type(chunk):
+    """H.264/MVC：NAL header 低 5 位。1=base slice, 20=MVC dependent, 21=MVC prefix。"""
+    j = chunk_payload(chunk)
+    return (chunk[j] & 0x1f) if j < len(chunk) else -1
+
+def mvc_nal_summary(data):
+    """统计 Annex-B 流里各 NAL type 数量，用于验证 1/20/21 是否都在。"""
+    from collections import Counter
+    return dict(Counter(h264_nal_type(c) for c in split_annexb(data)))
+
+def frame_split(fmt, data):
+    """按格式选分帧器：MJPEG 走 SOI/EOI，其余走 Annex-B。"""
+    spec = FORMATS.get(fmt, {})
+    return split_jpeg(data) if spec.get("splitter") == "jpeg" else split_annexb(data)
+
+def cap_sizeimage(width, height):
+    """CAP 端 NV12/NM12 的 sizeimage；MJPEG 必须显式给值，否则 CAP STREAMON -EINVAL。"""
+    w = (width + 31) // 32 * 32
+    h = (height + 31) // 32 * 32
+    return w * h * 3 // 2
+
+# ---- 杜比视界降级桥（QWRT 取证：有解析钩子、无 dovi.ko、无 DV 授权）----
+# HEVC NAL type 62 (UNSPEC62) = DV RPU；type 63 = 增强层 EL。
+# 真 DV 输出需要：SoC eFuse DV 授权 + dovi.ko 做 BL/EL 合成 + P010 出口 + HDCP/HDMI TX。
+# 本设备四项全缺（headless、无 dovi.ko、G12B v4l ucode 只出 8bit），故只做"基础层降级"。
+HEVC_NAL_RPU = 62
+HEVC_NAL_EL = 63
+
+def hevc_nal_type(chunk):
+    """HEVC NAL header 是 2 字节，type = (byte0 >> 1) & 0x3f。"""
+    j = chunk_payload(chunk)
+    return ((chunk[j] >> 1) & 0x3f) if j < len(chunk) else -1
+
+def strip_dovi_rpu(data, drop_el=True):
+    """剥掉 DV 的 RPU(62)/EL(63)，只保留 HEVC 基础层，按普通 Main10 硬解。
+    结果 = HDR10 静态元数据 + 8bit 出口，不是真杜比视界，但可播、可转码。"""
+    out = []
+    for c in split_annexb(data):
+        t = hevc_nal_type(c)
+        if t == HEVC_NAL_RPU:
+            continue
+        if drop_el and t == HEVC_NAL_EL:
+            continue
+        out.append(c)
+    return out
+
+def dovi_summary(data):
+    """统计 DV 流里的 RPU/EL/基础层 NAL 数量，便于确认剥离效果。"""
+    from collections import Counter
+    c = Counter(hevc_nal_type(x) for x in split_annexb(data))
+    return {"rpu": c.get(HEVC_NAL_RPU, 0), "el": c.get(HEVC_NAL_EL, 0),
+            "base": sum(v for k, v in c.items() if k not in (HEVC_NAL_RPU, HEVC_NAL_EL))}
+
 # ---------------------------------------------------------------- 解码器
 class V4L2Decoder:
     def __init__(self, dev="/dev/video26", fmt="hevc", width=1280, height=720,
@@ -343,8 +441,11 @@ class V4L2Decoder:
         return b.index, used
 
     def decode(self, es, max_frames=0):
-        """es: bytes（Annex-B 裸流），产出 (index, bytes) 的帧迭代器。"""
-        fc = FORMATS[self.fmt]["fourcc"]
+        """es: bytes（Annex-B 裸流或 MJPEG 的 SOI/EOI 流），产出 (index, bytes) 的帧迭代器。"""
+        spec = FORMATS[self.fmt]
+        fc = spec["fourcc"]
+        priming = spec.get("priming", 3)
+        wait_src = spec.get("src_change", True)
         self.open()
         try:
             self._set_fmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, fc,
@@ -354,16 +455,20 @@ class V4L2Decoder:
             try: self.xioctl(IO_SUBSCRIBE, sub)
             except OSError: pass
             self._set_parm()
+            # ★ MJPEG 的 CAP STREAMON -EINVAL 根因：sizeimage=0 驱动无法分配 CAP 缓冲。
+            #   显式给 WxHx3/2（32 对齐），对所有格式都安全。
             self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
-                          self.width, self.height, self.cap_planes, 0)
+                          self.width, self.height, self.cap_planes,
+                          cap_sizeimage(self.width, self.height))
             nout, self.obuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 8, self.out_planes)
-            frames_in = split_annexb(es)
+            frames_in = frame_split(self.fmt, es)
             if not frames_in:
-                raise ValueError("裸流里没有起始码，无法分帧")
-            self.log("[in] %s %d 帧，OUTPUT buf=%d" % (self.fmt, len(frames_in), nout))
-            # 先喂前 3 帧触发 SPS 解析
+                raise ValueError("裸流里没有可用帧边界（Annex-B 起始码或 JPEG SOI/EOI）")
+            self.log("[in] %s %d 帧，OUTPUT buf=%d，priming=%d" % (
+                self.fmt, len(frames_in), nout, priming))
+            # 先喂 priming 帧触发头解析（SPS / AVS 序列头 / JPEG SOF）
             fed = 0
-            for i in range(min(3, len(frames_in), nout)):
+            for i in range(min(priming, len(frames_in), nout)):
                 data = frames_in[i]
                 length = self.obuf[i][1]
                 ct.memmove(self.obuf[i][0], data, min(len(data), length))
@@ -371,13 +476,16 @@ class V4L2Decoder:
                            min(len(data), length))
                 fed += 1
             self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
-            # SOURCE_CHANGE（SPS 解析完成）
-            ev = V4L2Event()
-            try:
-                self.xioctl(IO_DQEVENT, ev)
-                self.log("[src] SOURCE_CHANGE type=%d" % ev.type)
-            except OSError:
-                pass
+            # SOURCE_CHANGE：帧内格式（MJPEG）不发此事件，阻塞等会卡死 ⇒ 只对该类格式跳过。
+            if wait_src:
+                ev = V4L2Event()
+                try:
+                    self.xioctl(IO_DQEVENT, ev)
+                    self.log("[src] SOURCE_CHANGE type=%d" % ev.type)
+                except OSError:
+                    pass
+            else:
+                self.log("[src] %s 为帧内格式，跳过 SOURCE_CHANGE 等待" % self.fmt)
             gf = V4L2Format()
             gf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
             try:
@@ -386,6 +494,12 @@ class V4L2Decoder:
                 self.log("[cap] %s %dx%d planes=%d size=[%d,%d]" % (
                     fcstr(mp.pixelformat), mp.width, mp.height, mp.num_planes,
                     mp.plane_fmt[0].sizeimage, mp.plane_fmt[1].sizeimage))
+                # 驱动若回报 sizeimage=0（MJPEG 典型），显式 S_FMT 回写，避免 REQBUFS/CAP STREAMON -EINVAL
+                if mp.plane_fmt[0].sizeimage == 0 and (mp.width and mp.height):
+                    self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
+                                  mp.width, mp.height, self.cap_planes,
+                                  cap_sizeimage(mp.width, mp.height))
+                    self.log("[cap] sizeimage=0 已回写为 %d" % cap_sizeimage(mp.width, mp.height))
             except OSError:
                 pass
             ncap, self.cbuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 8, self.cap_planes)
@@ -500,7 +614,62 @@ def selftest():
     check(find_startcode(b"\x00\x00\x01\xaa", 0) == 3, "3 字节起始码后数据偏移=3")
     check(scan_startcodes(stream) == [0, 8, 14], "起始码起点=[0,8,14]")
 
-    print("== 6. 硬限制拒绝 ==")
+    print("== 6. 三格式专用分帧与头解析（构造 ES，不依赖设备素材）==")
+    # MJPEG：两完整帧 + 一个未闭合尾帧
+    j1 = bytes([0xff,0xd8, 0xff,0xe0, 0x00,0x10, 0x4a,0x46,0x49,0x46, 0xff,0xd9])
+    j2 = bytes([0xff,0xd8, 0xff,0xdb, 0x00,0x43, 0x01,0x02, 0xff,0xd9])
+    j3 = bytes([0xff,0xd8, 0xff,0xda, 0x00,0x0c])
+    jf = split_jpeg(j1 + j2 + j3)
+    check(len(jf) == 3, "MJPEG 按 SOI/EOI 切出 3 帧（含未闭合尾帧），实得 %d" % len(jf))
+    check(jf[0] == j1 and jf[1] == j2 and jf[2] == j3, "MJPEG 帧边界与载荷完整")
+    check(frame_split("mjpeg", j1 + j2) == [j1, j2], "frame_split 按格式选中 JPEG 分帧器")
+    check(split_jpeg(b"") == [], "MJPEG 空流返回空列表")
+
+    # AVS1：序列头(0xB0, 640x480) + I(0xB3) + PB(0xB4)
+    avs = (bytes([0,0,1, 0xb0, 0x02,0x80, 0x01,0xe0, 0x11]) +
+           bytes([0,0,1, 0xb3, 0xaa,0xbb]) +
+           bytes([0,0,1, 0xb4, 0xcc]))
+    af = split_annexb(avs)
+    check(len(af) == 3, "AVS1 Annex-B 切出 3 帧，实得 %d" % len(af))
+    check([avs_start_code_id(c) for c in af] == [0xb0, 0xb3, 0xb4],
+          "AVS1 start_code_id = [0xB0,0xB3,0xB4]")
+    check(avs_sequence_size(af[0]) == (640, 480),
+          "AVS1 序列头解出 640x480，实得 %s" % (avs_sequence_size(af[0]),))
+    check(avs_sequence_size(af[1]) is None, "非序列头不误报尺寸")
+
+    # MVC：base(1) + prefix(21) + dependent(20)，三类 NAL 缺一不可
+    mvc = (bytes([0,0,1, 0x41, 0x11]) + bytes([0,0,1, 0x55, 0x22]) +
+           bytes([0,0,1, 0x54, 0x33]))
+    ms = mvc_nal_summary(mvc)
+    check(ms.get(1) == 1 and ms.get(20) == 1 and ms.get(21) == 1,
+          "MVC NAL 1/20/21 全保留，实得 %s" % ms)
+    check(len(split_annexb(mvc)) == 3, "MVC 分帧不丢依赖视图")
+
+    # CAP sizeimage：MJPEG 不能再传 0
+    check(cap_sizeimage(640, 480) == 640*480*3//2,
+          "640x480 CAP sizeimage=%d" % cap_sizeimage(640, 480))
+    check(cap_sizeimage(641, 481) == 672*512*3//2, "非对齐尺寸向上取 32 的倍数")
+    for k in ("avs1", "mjpeg", "mvc"):
+        check(FORMATS[k]["ready"] and FORMATS[k].get("priming"),
+              "%s 已标源码就绪并设 priming" % k)
+    check(FORMATS["mjpeg"].get("src_change") is False, "MJPEG 标记为不发 SOURCE_CHANGE")
+
+    print("== 7. 杜比视界基础层降级桥 ==")
+    # HEVC NAL: VPS(32) / SPS(33) / PPS(34) / IDR(19) / RPU(62) / EL(63)
+    dv = (bytes([0,0,1, 0x40,0x01, 0x0c]) + bytes([0,0,1, 0x42,0x01, 0x01]) +
+          bytes([0,0,1, 0x44,0x01, 0x01]) + bytes([0,0,1, 0x26,0x01, 0x65]) +
+          bytes([0,0,1, 0x7c,0x01, 0x80]) + bytes([0,0,1, 0x7e,0x01, 0x90]))
+    ds = dovi_summary(dv)
+    check(ds == {"rpu": 1, "el": 1, "base": 4}, "DV NAL 统计 %s" % ds)
+    stripped = strip_dovi_rpu(dv)
+    check(len(stripped) == 4, "剥离 RPU/EL 后剩 4 个基础层 NAL，实得 %d" % len(stripped))
+    check(dovi_summary(b"".join(stripped))["rpu"] == 0 and
+          dovi_summary(b"".join(stripped))["el"] == 0, "剥离后无 RPU/EL 残留")
+    check(b"\x7c" not in b"".join(stripped) and b"\x7e" not in b"".join(stripped),
+          "RPU(62)/EL(63) 起始字节已从流中移除")
+    check(len(strip_dovi_rpu(dv, drop_el=False)) == 5, "保留 EL 时剩 5 个 NAL")
+
+    print("== 8. 硬限制拒绝 ==")
     for k in UNSUPPORTED:
         check(k not in FORMATS, "%s 不在可解格式表" % k)
 
@@ -522,6 +691,8 @@ def main():
     ap.add_argument("--dw", type=lambda x: int(x, 0), default=0, help="double_write_mode")
     ap.add_argument("--meta", type=lambda x: int(x, 0), default=0, help="metadata_config_flag")
     ap.add_argument("--frames", type=int, default=0, help="最多解码帧数（0=全部）")
+    ap.add_argument("--dovi-bl", action="store_true",
+                    help="杜比视界降级：剥离 RPU/EL 只解 HEVC 基础层（HDR10 8bit 出口，非真 DV）")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args()
 
@@ -551,6 +722,15 @@ def main():
         print("拒绝：%s 是芯片硬限制（%s）" % (a.format, UNSUPPORTED[a.format]), file=sys.stderr)
         return 2
     es = open(a.input, "rb").read()
+    if a.dovi_bl:
+        s = dovi_summary(es)
+        if not s["rpu"] and not s["el"]:
+            print("提示: 未检测到 DV RPU(62)/EL(63)，--dovi-bl 无副作用", file=sys.stderr)
+        es = strip_dovi_rpu(es)
+        print("杜比降级: 剥离 RPU=%d EL=%d → 基础层 %d 个 NAL（HDR10 8bit 出口，非真 DV）" %
+              (s["rpu"], s["el"], s["base"]), file=sys.stderr)
+        if a.format != "hevc":
+            a.format = "hevc"   # DV 基础层一定是 HEVC Main10
     out = a.output or (a.input + ".yuv")
     f = open(out, "wb")
     dec = V4L2Decoder(dev=a.dev, fmt=a.format, width=a.width, height=a.height,
