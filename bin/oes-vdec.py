@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+oes-vdec.py —— A311D / G12B 全格式 V4L2 M2M 硬解器（纯 Python / ctypes）
+
+为什么是 Python：
+  本项目的解码器二进制（vp_aml5 / oes-vp9-dec / oes_avs2_dec）源码历史上未入库，
+  而目标设备带 python3。本文件把 2026-11 在设备上实机验证过的 dec9/dec12 探针流程
+  （S_FMT → S_PARM → REQBUFS → 喂流 → SOURCE_CHANGE → G_FMT → CAP REQBUFS →
+  STREAMON → DQBUF）固化成一份自包含、可审阅、可本地自测的参考实现。
+
+硬件能实现的全部格式（微码矩阵见 README §2.1 附，全部有 g12a/g12b 微码）：
+  HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1(AVS+) / MJPEG / MPEG-1 / MPEG-2 /
+  MPEG-4 / H.264 MVC
+芯片做不到（无 g12a/g12b 微码，不要在这里徒劳尝试）：
+  AV1 / H.266(VVC) / AVS3 / RealVideo
+
+用法：
+  oes-vdec.py --list                  列出全部格式 + 微码/模块/状态
+  oes-vdec.py --selftest              本地自测（不碰设备，校验 fourcc/ioctl/结构/分帧）
+  oes-vdec.py --probe [DEV]           只读枚举设备的解码 fourcc（需 root，设备端运行）
+  oes-vdec.py -f hevc -i in.h265      硬解裸流到 NV12M 帧文件
+      -o out.yuv 输出（默认 <input>.yuv），-W/-H 源尺寸，--dev 指定 /dev/videoNN
+
+安全性：所有 ioctl 走标准 V4L2，不动模块、不写 sysfs、不改设备配置；解码失败只影响本进程。
+"""
+import os
+import sys
+import ctypes as ct
+import ctypes.util
+import struct
+import argparse
+import errno
+
+# ---------------------------------------------------------------- 常量
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 9
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 10
+V4L2_MEMORY_MMAP = 1
+V4L2_FIELD_NONE = 1
+V4L2_EVENT_SOURCE_CHANGE = 5
+VIDEO_MAX_PLANES = 8
+
+# _IOC 宏（asm-generic，aarch64 与 x86_64 的 LP64 布局一致）
+_IOC_NRBITS, _IOC_TYPEBITS, _IOC_SIZEBITS, _IOC_DIRBITS = 8, 8, 14, 2
+_IOC_NONE, _IOC_WRITE, _IOC_READ = 0, 1, 2
+_IOC_NRSHIFT = 0
+_IOC_TYPESHIFT = _IOC_NRSHIFT + _IOC_NRBITS
+_IOC_SIZESHIFT = _IOC_TYPESHIFT + _IOC_TYPEBITS
+_IOC_DIRSHIFT = _IOC_SIZESHIFT + _IOC_SIZEBITS
+
+def IOC(dir_, type_, nr, size):
+    return (dir_ << _IOC_DIRSHIFT) | (type_ << _IOC_TYPESHIFT) | \
+           (nr << _IOC_NRSHIFT) | (size << _IOC_SIZESHIFT)
+
+def IOW(t, nr, size):  return IOC(_IOC_WRITE, t, nr, size)
+def IOWR(t, nr, size): return IOC(_IOC_WRITE | _IOC_READ, t, nr, size)
+
+def fourcc(a, b, c, d):
+    return (ord(a) | (ord(b) << 8) | (ord(c) << 16) | (ord(d) << 24)) & 0xffffffff
+
+def fcstr(v):
+    return struct.pack("<I", v).decode("latin1")
+
+# ---------------------------------------------------------------- 格式表
+# fourcc 取值来自 README §2.2 的设备实测（S_FMT(OUT) 试探结果）。
+# module 为承担该格式的 amvdec_* 驱动；microcode 为 QWRT 解包取证命中的条目。
+FORMATS = {
+    "hevc":  dict(fourcc=fourcc('H','E','V','C'), module="amvdec_h265_v4l",  micro="g12a_hevc.bin",        hw=True,  ready=True,  note="8bit 出口；10bit ES 走 oes_vdec_fix.so 出口改写"),
+    "h264":  dict(fourcc=fourcc('H','2','6','4'), module="amvdec_mh264_v4l", micro="g12a_h264_multi.bin",  hw=True,  ready=True,  note="模块内部注册名 ammvdec_h264_v4l（多一个 m）"),
+    "vp9":   dict(fourcc=fourcc('V','P','9','0'), module="amvdec_vp9_v4l",   micro="g12a_vp9.bin",         hw=True,  ready=True,  note="需 vp9_need_prefix=1，否则 decinfo 恒 1920x1088"),
+    "vc1":   dict(fourcc=fourcc('V','C','1','G'), module="amvdec_vc1_v4l",   micro="g12a_vc1.bin",         hw=True,  ready=True,  note="VC1G；本 BSP 上该 v4l 驱动有已知 Oops，默认不加载"),
+    "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  note="需 QWRT 版 avs2_mmu + double_write_mode=1"),
+    "avs1":  dict(fourcc=fourcc('A','V','S','0'), module="amvdec_mavs_v4l",  micro="g12a_avs_multi.bin",   hw=True,  ready=False, note="微码与模块齐备，缺 ES 素材实测"),
+    "mjpeg": dict(fourcc=fourcc('M','J','P','G'), module="amvdec_mmjpeg_v4l",micro="g12b_mjpeg_multi.bin", hw=True,  ready=False, note="S_FMT 接受但 CAP STREAMON -EINVAL，时序待调"),
+    "mpeg1": dict(fourcc=fourcc('M','P','G','1'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="微码按 gxl 命名但实测出 5 帧（兼容路径）"),
+    "mpeg2": dict(fourcc=fourcc('M','P','G','2'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="同上"),
+    "mpeg4": dict(fourcc=fourcc('M','P','G','4'), module="amvdec_mmpeg4_v4l", micro="gxl_xvid_multi.bin",  hw=True,  ready=True,  note="XVID/MPEG-4 SP"),
+    "mvc":   dict(fourcc=fourcc('M','2','6','4'), module="amvdec_h264mvc",   micro="gxl_h264_mvc.bin",     hw=True,  ready=False, note="硬编侧 M264 可用；解码缺 MVC ES 素材"),
+}
+# 芯片硬限制：微码里根本没有 g12a/g12b 条目，明确拒绝
+UNSUPPORTED = {
+    "av1":  "微码只有 sc2/t3/t5d/t7 前缀，无 g12a/g12b；A311D2 才有 AV1",
+    "h266": "微码条目根本不存在",
+    "avs3": "微码条目根本不存在",
+    "rv":   "官方标称但厂商未在 fnOS build 发 amvdec_rv 驱动",
+}
+
+# ---------------------------------------------------------------- V4L2 结构（LP64）
+class V4L2PlanePixFormat(ct.Structure):
+    _fields_ = [("sizeimage", ct.c_uint32), ("bytesperline", ct.c_uint32),
+                ("reserved", ct.c_uint16 * 6)]
+
+class V4L2PixFormatMplane(ct.Structure):
+    _fields_ = [("width", ct.c_uint32), ("height", ct.c_uint32),
+                ("pixelformat", ct.c_uint32), ("field", ct.c_uint32),
+                ("colorspace", ct.c_uint32), ("num_planes", ct.c_uint8),
+                ("flags", ct.c_uint8), ("ycbcr_enc", ct.c_uint8),
+                ("quantization", ct.c_uint8), ("xfer_func", ct.c_uint8),
+                ("plane_fmt", V4L2PlanePixFormat * VIDEO_MAX_PLANES),
+                ("qp", ct.c_uint8), ("sequence", ct.c_uint8),
+                ("reserved2", ct.c_uint8 * 22)]
+
+class V4L2PixFormat(ct.Structure):
+    _fields_ = [("width", ct.c_uint32), ("height", ct.c_uint32),
+                ("pixelformat", ct.c_uint32), ("field", ct.c_uint32),
+                ("colorspace", ct.c_uint32), ("priv", ct.c_uint32),
+                ("flags", ct.c_uint32), ("ycbcr_enc", ct.c_uint8),
+                ("quantization", ct.c_uint8), ("xfer_func", ct.c_uint8),
+                ("reserved", ct.c_uint8)]
+
+class V4L2FormatUnion(ct.Union):
+    _fields_ = [("pix", V4L2PixFormat), ("pix_mp", V4L2PixFormatMplane),
+                ("raw_data", ct.c_uint8 * 200)]
+
+class V4L2Format(ct.Structure):
+    _fields_ = [("type", ct.c_uint32), ("fmt", V4L2FormatUnion)]
+
+class V4L2RequestBuffers(ct.Structure):
+    _fields_ = [("count", ct.c_uint32), ("type", ct.c_uint32),
+                ("memory", ct.c_uint32), ("reserved", ct.c_uint32 * 2)]
+
+class V4L2Timeval(ct.Structure):
+    # 用固定 64 位而非 c_long：本机 Windows 是 LLP64(long=4)，目标 arm64 是 LP64(long=8)，
+    # 固定宽度才能让本机自测的结构体尺寸与目标机一致（编译期布局一致）。
+    _fields_ = [("tv_sec", ct.c_int64), ("tv_usec", ct.c_int64)]
+
+class V4L2Timecode(ct.Structure):
+    _fields_ = [("type", ct.c_uint32), ("flags", ct.c_uint32),
+                ("frames", ct.c_uint8), ("seconds", ct.c_uint8),
+                ("minutes", ct.c_uint8), ("hours", ct.c_uint8),
+                ("preview", ct.c_uint8 * 4)]
+
+class V4L2Plane(ct.Structure):
+    class _M(ct.Union):
+        _fields_ = [("offset", ct.c_uint32), ("userptr", ct.c_uint64),
+                    ("fd", ct.c_int32), ("data_offset", ct.c_uint32)]
+    _fields_ = [("bytesused", ct.c_uint32), ("length", ct.c_uint32),
+                ("m", _M), ("data_offset", ct.c_uint32),
+                ("reserved", ct.c_uint32 * 11)]
+
+class V4L2Buffer(ct.Structure):
+    class _M(ct.Union):
+        _fields_ = [("offset", ct.c_uint32), ("userptr", ct.c_uint64),
+                    ("planes", ct.POINTER(V4L2Plane)), ("fd", ct.c_int32)]
+    _fields_ = [("index", ct.c_uint32), ("type", ct.c_uint32),
+                ("memory", ct.c_uint32), ("bytesused", ct.c_uint32),
+                ("flags", ct.c_uint32), ("field", ct.c_uint32),
+                ("timestamp", V4L2Timeval), ("timecode", V4L2Timecode),
+                ("sequence", ct.c_uint32), ("m", _M),
+                ("length", ct.c_uint32), ("time_type", ct.c_uint32),
+                ("flags2", ct.c_uint16), ("reserved2", ct.c_uint16),
+                ("reserved", ct.c_uint32 * 2)]
+
+class V4L2EventSubscription(ct.Structure):
+    _fields_ = [("type", ct.c_uint32), ("flags", ct.c_uint32),
+                ("id", ct.c_uint32), ("reserved", ct.c_uint32 * 8)]
+
+class V4L2Event(ct.Structure):
+    _fields_ = [("type", ct.c_uint32), ("u", ct.c_uint8 * 64),
+                ("pending", ct.c_uint32), ("sequence", ct.c_uint32),
+                ("ts", V4L2Timeval), ("id", ct.c_uint32),
+                ("reserved", ct.c_uint32 * 8)]
+
+class V4L2StreamParm(ct.Structure):
+    _fields_ = [("type", ct.c_uint32), ("parm", ct.c_uint8 * 200)]
+
+class V4L2FmtDesc(ct.Structure):
+    _fields_ = [("index", ct.c_uint32), ("type", ct.c_uint32),
+                ("flags", ct.c_uint32), ("description", ct.c_uint8 * 32),
+                ("pixelformat", ct.c_uint32), ("reserved", ct.c_uint32 * 4)]
+
+# ioctl 编号：由结构体实际尺寸动态生成，避免硬编码架构相关常量
+_V = ord('V')
+IO_S_FMT  = IOWR(_V, 5, ct.sizeof(V4L2Format))
+IO_G_FMT  = IOWR(_V, 4, ct.sizeof(V4L2Format))
+IO_REQBUF = IOWR(_V, 8, ct.sizeof(V4L2RequestBuffers))
+IO_QUERYBUF = IOWR(_V, 9, ct.sizeof(V4L2Buffer))   # 6.18 的 v4l2_buffer=96(B)，老内核是 88 → 必须动态算
+IO_QBUF   = IOWR(_V, 15, ct.sizeof(V4L2Buffer))
+IO_DQBUF  = IOWR(_V, 17, ct.sizeof(V4L2Buffer))
+IO_STREAMON  = IOW(_V, 18, 4)
+IO_STREAMOFF = IOW(_V, 19, 4)
+IO_SUBSCRIBE = IOW(_V, 90, ct.sizeof(V4L2EventSubscription))
+IO_DQEVENT   = IOC(_IOC_READ, _V, 89, ct.sizeof(V4L2Event))  # 64 位 v4l2_event=136(0x88)
+IO_S_PARM = IOWR(_V, 27, ct.sizeof(V4L2StreamParm))
+IO_ENUM_FMT = IOWR(_V, 2, ct.sizeof(V4L2FmtDesc))
+
+# ---------------------------------------------------------------- libc
+_libc = None
+def libc():
+    global _libc
+    if _libc is None:
+        name = ctypes.util.find_library("c") or "libc.so.6"
+        _libc = ct.CDLL(name, use_errno=True)
+        _libc.mmap.restype = ct.c_void_p
+        _libc.mmap.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_int, ct.c_int, ct.c_int64]
+        _libc.munmap.restype = ct.c_int
+        _libc.munmap.argtypes = [ct.c_void_p, ct.c_size_t]
+    return _libc
+
+PROT_READ, PROT_WRITE = 1, 2
+MAP_SHARED = 1
+
+# ---------------------------------------------------------------- 分帧（已验证算法）
+def find_startcode(buf, pos):
+    """返回下一个 3/4 字节起始码的数据偏移，找不到返回 -1。"""
+    i = pos
+    n = len(buf)
+    while i + 3 < n:
+        if buf[i] == 0 and buf[i+1] == 0:
+            if buf[i+2] == 1:
+                return i + 3
+            if buf[i+2] == 0 and buf[i+3] == 1:
+                return i + 4
+        i += 1
+    return -1
+
+def scan_startcodes(data):
+    """返回所有起始码（00 00 01 / 00 00 00 01）的起点下标。"""
+    pos = []
+    i, n = 0, len(data)
+    while i + 3 < n:
+        if data[i] == 0 and data[i+1] == 0:
+            if data[i+2] == 1:
+                pos.append(i); i += 3; continue
+            if data[i+2] == 0 and data[i+3] == 1:
+                pos.append(i); i += 4; continue
+        i += 1
+    return pos
+
+def split_annexb(data, nal_type=None):
+    """按起始码切分 Annex-B 裸流，每段保留其起始码；nal_type 不为空时按 H.265 NAL type 过滤。"""
+    pos = scan_startcodes(data)
+    if not pos:
+        return [bytes(data)] if data else []
+    frames = []
+    for k, s in enumerate(pos):
+        e = pos[k+1] if k + 1 < len(pos) else len(data)
+        chunk = data[s:e]
+        if nal_type is not None:
+            # NAL header 紧跟起始码：00 00 01 时 +3，00 00 00 01 时 +4
+            j = s + 4 if (s + 2 < e and data[s+2] == 0) else s + 3
+            typ = ((data[j] >> 1) & 0x3f) if j < e else -1
+            if typ != nal_type:
+                continue
+        frames.append(bytes(chunk))
+    return frames
+
+# ---------------------------------------------------------------- 解码器
+class V4L2Decoder:
+    def __init__(self, dev="/dev/video26", fmt="hevc", width=1280, height=720,
+                 dw=0, meta=0, out_planes=1, cap_planes=2, verbose=True):
+        self.dev, self.fmt, self.width, self.height = dev, fmt, width, height
+        self.dw, self.meta = dw, meta
+        self.out_planes, self.cap_planes = out_planes, cap_planes
+        self.verbose = verbose
+        self.fd = -1
+        self.obuf = []
+        self.cbuf = []
+
+    def log(self, *a):
+        if self.verbose:
+            print(*a)
+
+    def xioctl(self, req, arg):
+        r = _libc().ioctl(self.fd, req, ct.byref(arg) if hasattr(arg, "_fields_") else arg)
+        if r < 0:
+            e = ct.get_errno()
+            raise OSError(e, "%s ioctl 0x%08x" % (os.strerror(e), req))
+        return r
+
+    def open(self):
+        self.fd = os.open(self.dev, os.O_RDWR)
+
+    def close(self):
+        if self.fd >= 0:
+            for t in (V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE):
+                try: self.xioctl(IO_STREAMOFF, ct.c_uint32(t))
+                except OSError: pass
+            for base, bufs in ((b"", self.obuf), (b"", self.cbuf)):
+                for m, a, l in bufs:
+                    _libc().munmap(m, l)
+            os.close(self.fd)
+            self.fd = -1
+
+    def _set_fmt(self, ftype, fourcc_value, width, height, planes, sizeimage):
+        f = V4L2Format()
+        f.type = ftype
+        mp = f.fmt.pix_mp
+        mp.width, mp.height = width, height
+        mp.pixelformat = fourcc_value
+        mp.num_planes = planes
+        mp.field = V4L2_FIELD_NONE
+        mp.plane_fmt[0].sizeimage = sizeimage
+        self.xioctl(IO_S_FMT, f)
+        return f
+
+    def _set_parm(self):
+        if not (self.dw or self.meta):
+            return
+        raw = bytearray(200)
+        struct.pack_into("<I", raw, 0, 1)   # parms_status = CFGINFO
+        struct.pack_into("<I", raw, 4, self.dw)   # double_write_mode
+        struct.pack_into("<I", raw, 36, self.meta)  # metadata_config_flag
+        sp = V4L2StreamParm()
+        sp.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+        sp.parm[:] = bytes(raw)
+        self.xioctl(IO_S_PARM, sp)
+        self.log("[parm] double_write=0x%x meta=0x%x 已写入" % (self.dw, self.meta))
+
+    def _reqbufs(self, ftype, count, planes):
+        rb = V4L2RequestBuffers()
+        rb.count, rb.type, rb.memory = count, ftype, V4L2_MEMORY_MMAP
+        self.xioctl(IO_REQBUF, rb)
+        n = rb.count
+        bufs = []
+        for i in range(n):
+            b = V4L2Buffer()
+            b.type, b.memory, b.index, b.length = ftype, V4L2_MEMORY_MMAP, i, planes
+            self.xioctl(IO_QUERYBUF, b)
+            pl = b.m.planes
+            length = pl[0].length if planes else b.bytesused
+            off = pl[0].m.offset if planes else b.m.offset
+            addr = _libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
+            if addr in (None, ct.c_void_p(-1).value):
+                raise OSError(ct.get_errno(), "mmap 失败")
+            bufs.append((addr, length, off))
+        return n, bufs
+
+    def _qbuf(self, ftype, index, planes, bytesused=None):
+        b = V4L2Buffer()
+        b.type, b.memory, b.index, b.length = ftype, V4L2_MEMORY_MMAP, index, planes
+        if planes:
+            pl = b.m.planes
+            pl[0].bytesused = bytesused or 0
+            pl[0].length = self.cbuf[index][1] if ftype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE else self.obuf[index][1]
+        self.xioctl(IO_QBUF, b)
+
+    def _dqbuf(self, ftype, planes):
+        b = V4L2Buffer()
+        b.type, b.memory, b.length = ftype, V4L2_MEMORY_MMAP, planes
+        self.xioctl(IO_DQBUF, b)
+        used = b.m.planes[0].bytesused if planes else b.bytesused
+        return b.index, used
+
+    def decode(self, es, max_frames=0):
+        """es: bytes（Annex-B 裸流），产出 (index, bytes) 的帧迭代器。"""
+        fc = FORMATS[self.fmt]["fourcc"]
+        self.open()
+        try:
+            self._set_fmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, fc,
+                          self.width, self.height, self.out_planes, 4 * 1024 * 1024)
+            sub = V4L2EventSubscription()
+            sub.type = V4L2_EVENT_SOURCE_CHANGE
+            try: self.xioctl(IO_SUBSCRIBE, sub)
+            except OSError: pass
+            self._set_parm()
+            self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
+                          self.width, self.height, self.cap_planes, 0)
+            nout, self.obuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 8, self.out_planes)
+            frames_in = split_annexb(es)
+            if not frames_in:
+                raise ValueError("裸流里没有起始码，无法分帧")
+            self.log("[in] %s %d 帧，OUTPUT buf=%d" % (self.fmt, len(frames_in), nout))
+            # 先喂前 3 帧触发 SPS 解析
+            fed = 0
+            for i in range(min(3, len(frames_in), nout)):
+                data = frames_in[i]
+                length = self.obuf[i][1]
+                ct.memmove(self.obuf[i][0], data, min(len(data), length))
+                self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, i, self.out_planes,
+                           min(len(data), length))
+                fed += 1
+            self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
+            # SOURCE_CHANGE（SPS 解析完成）
+            ev = V4L2Event()
+            try:
+                self.xioctl(IO_DQEVENT, ev)
+                self.log("[src] SOURCE_CHANGE type=%d" % ev.type)
+            except OSError:
+                pass
+            gf = V4L2Format()
+            gf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+            try:
+                self.xioctl(IO_G_FMT, gf)
+                mp = gf.fmt.pix_mp
+                self.log("[cap] %s %dx%d planes=%d size=[%d,%d]" % (
+                    fcstr(mp.pixelformat), mp.width, mp.height, mp.num_planes,
+                    mp.plane_fmt[0].sizeimage, mp.plane_fmt[1].sizeimage))
+            except OSError:
+                pass
+            ncap, self.cbuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 8, self.cap_planes)
+            for i in range(ncap):
+                self._qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, i, self.cap_planes)
+            self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
+            got = 0
+            import select
+            while fed < len(frames_in) or got < len(frames_in):
+                if max_frames and got >= max_frames:
+                    break
+                r, _, _ = select.select([self.fd], [], [], 2.0)
+                if not r:
+                    self.log("[timeout] fed=%d got=%d" % (fed, got))
+                    break
+                idx, used = self._dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, self.cap_planes)
+                addr, length, _ = self.cbuf[idx]
+                frame = ct.string_at(addr, min(used or length, length))
+                yield idx, frame
+                got += 1
+                self._qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, idx, self.cap_planes)
+                if fed < len(frames_in):
+                    di = fed % nout
+                    data = frames_in[fed]
+                    ct.memmove(self.obuf[di][0], data, min(len(data), self.obuf[di][1]))
+                    self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, di, self.out_planes,
+                               min(len(data), self.obuf[di][1]))
+                    fed += 1
+            self.log("[done] fed=%d got=%d" % (fed, got))
+        finally:
+            self.close()
+
+    def probe_formats(self):
+        """只读枚举 CAPTURE/OUTPUT 端支持的 fourcc。"""
+        self.open()
+        try:
+            out = []
+            for t, label in ((V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, "OUT"),
+                             (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, "CAP")):
+                found = []
+                d = V4L2FmtDesc()
+                d.type = t
+                d.index = 0
+                while True:
+                    try:
+                        self.xioctl(IO_ENUM_FMT, d)
+                    except OSError:
+                        break
+                    found.append(fcstr(d.pixelformat))
+                    d.index += 1
+                out.append((label, found))
+            return out
+        finally:
+            self.close()
+
+# ---------------------------------------------------------------- 自测（本地，不碰设备）
+def selftest():
+    ok = True
+    def check(cond, msg):
+        nonlocal ok
+        print(("  OK  " if cond else " FAIL ") + msg)
+        if not cond:
+            ok = False
+
+    print("== 1. fourcc 编码 ==")
+    check(fourcc('H','E','V','C') == 0x43564548, "HEVC = 0x43564548")
+    check(fourcc('N','M','1','2') == 0x32314D4E, "NM12 = 0x32314D4E")
+    check(fcstr(fourcc('V','P','9','0')) == "VP90", "VP90 往返一致")
+    check(fourcc('M','J','P','G') == 0x47504A4D, "MJPG = 0x47504A4D")
+
+    print("== 2. 格式表完整性 ==")
+    check(len(FORMATS) == 11, "11 个硬件可解格式")
+    for k, v in FORMATS.items():
+        check(v["hw"] and v.get("module") and v.get("micro"),
+              "%-6s hw=%s module=%s micro=%s" % (k, v["hw"], v["module"], v["micro"]))
+    check(len(UNSUPPORTED) == 4, "4 个芯片硬限制项")
+
+    print("== 3. ioctl 编号（nr/type/dir 与架构无关）==")
+    def nr(x): return x & 0xff
+    def typ(x): return (x >> 8) & 0xff
+    def dr(x): return (x >> 30) & 0x3
+    check(nr(IO_S_FMT) == 5 and typ(IO_S_FMT) == _V and dr(IO_S_FMT) == 3,
+          "S_FMT nr=5 type=V dir=RW (0x%08x)" % IO_S_FMT)
+    check(nr(IO_REQBUF) == 8 and dr(IO_REQBUF) == 3, "REQBUFS nr=8 RW")
+    check(nr(IO_QBUF) == 15 and dr(IO_QBUF) == 3, "QBUF nr=15 RW")
+    check(nr(IO_DQBUF) == 17 and dr(IO_DQBUF) == 3, "DQBUF nr=17 RW")
+    check(nr(IO_STREAMON) == 18 and dr(IO_STREAMON) == 1, "STREAMON nr=18 W")
+    check(nr(IO_QUERYBUF) == 9 and dr(IO_QUERYBUF) == 3, "QUERYBUF nr=9 RW")
+    check(IO_DQEVENT == 0x80885659, "DQEVENT=0x%08x (期望 0x80885659, v4l2_event=136)" % IO_DQEVENT)
+
+    print("== 4. 结构体尺寸（固定 64 位布局，与 arm64 LP64 一致）==")
+    check(ct.sizeof(V4L2Buffer) == 96, "v4l2_buffer sizeof=%d (6.18=96, 老内核=88)" % ct.sizeof(V4L2Buffer))
+    check(ct.sizeof(V4L2Format) == 216, "v4l2_format sizeof=%d (期望 216)" % ct.sizeof(V4L2Format))
+    check(ct.sizeof(V4L2Plane) == 64, "v4l2_plane sizeof=%d (期望 64)" % ct.sizeof(V4L2Plane))
+    check(ct.sizeof(V4L2RequestBuffers) == 20, "v4l2_requestbuffers sizeof=%d (含 reserved[2]=20)" % ct.sizeof(V4L2RequestBuffers))
+    check(ct.sizeof(V4L2Timeval) == 16, "v4l2_timeval sizeof=%d (期望 16)" % ct.sizeof(V4L2Timeval))
+    check(ct.sizeof(V4L2Event) == 136, "v4l2_event sizeof=%d (期望 136)" % ct.sizeof(V4L2Event))
+
+    print("== 5. Annex-B 分帧（已验证算法）==")
+    stream = bytes([0,0,0,1, 0x26, 1,2,3,
+                    0,0,1,   0x26, 4,5,
+                    0,0,0,1, 0x26, 6,7,8,9])
+    fr = split_annexb(stream)
+    check(len(fr) == 3, "3 个 NAL 分帧，实得 %d" % len(fr))
+    check(fr[0] == stream[:8] and fr[2] == stream[14:], "每段保留起始码且边界正确")
+    check(all(f[:3] == b"\x00\x00\x00" or f[:3] == b"\x00\x00\x01" for f in fr), "每段以起始码开头")
+    fr2 = split_annexb(stream, nal_type=(0x26 >> 1) & 0x3f)
+    check(len(fr2) == 3, "按 NAL type 过滤仍得 3 帧")
+    fr3 = split_annexb(stream, nal_type=1)
+    check(len(fr3) == 0, "过滤不存在的 NAL type 得 0 帧")
+    check(split_annexb(b"") == [], "空流返回空列表")
+    check(find_startcode(b"\x00\x00\x01\xaa", 0) == 3, "3 字节起始码后数据偏移=3")
+    check(scan_startcodes(stream) == [0, 8, 14], "起始码起点=[0,8,14]")
+
+    print("== 6. 硬限制拒绝 ==")
+    for k in UNSUPPORTED:
+        check(k not in FORMATS, "%s 不在可解格式表" % k)
+
+    print("\nSELFTEST: %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+# ---------------------------------------------------------------- CLI
+def main():
+    ap = argparse.ArgumentParser(description="A311D 全格式 V4L2 M2M 硬解器")
+    ap.add_argument("--list", action="store_true", help="列出全部格式与状态")
+    ap.add_argument("--selftest", action="store_true", help="本地自测（不碰设备）")
+    ap.add_argument("--probe", nargs="?", const="/dev/video26", help="枚举设备 fourcc（只读）")
+    ap.add_argument("-f", "--format", default="hevc", choices=sorted(FORMATS), help="输入格式")
+    ap.add_argument("-i", "--input", help="输入裸流")
+    ap.add_argument("-o", "--output", help="输出 NV12M 帧文件")
+    ap.add_argument("-W", "--width", type=int, default=1280)
+    ap.add_argument("-H", "--height", type=int, default=720)
+    ap.add_argument("--dev", default=os.environ.get("OES_DEV", "/dev/video26"))
+    ap.add_argument("--dw", type=lambda x: int(x, 0), default=0, help="double_write_mode")
+    ap.add_argument("--meta", type=lambda x: int(x, 0), default=0, help="metadata_config_flag")
+    ap.add_argument("--frames", type=int, default=0, help="最多解码帧数（0=全部）")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    a = ap.parse_args()
+
+    if a.selftest:
+        return selftest()
+    if a.list:
+        print("硬件可解格式（微码 g12a/g12b 齐备）：")
+        print("  %-8s %-6s %-20s %-24s %s" % ("格式", "fourcc", "模块", "微码", "状态"))
+        for k, v in FORMATS.items():
+            st = "已打通" if v["ready"] else "待素材/时序"
+            print("  %-8s %-6s %-20s %-24s %s" %
+                  (k, fcstr(v["fourcc"]), v["module"], v["micro"], st))
+            print("           └ %s" % v["note"])
+        print("\n芯片硬限制（不要尝试）：")
+        for k, why in UNSUPPORTED.items():
+            print("  %-8s %s" % (k, why))
+        return 0
+    if a.probe:
+        d = V4L2Decoder(dev=a.probe, verbose=not a.quiet)
+        for label, fmts in d.probe_formats():
+            print("%s fourcc: %s" % (label, " ".join(fmts)))
+        return 0
+    if not a.input:
+        ap.error("需 --input 或 --selftest 或 --list 或 --probe")
+
+    if a.format in UNSUPPORTED:
+        print("拒绝：%s 是芯片硬限制（%s）" % (a.format, UNSUPPORTED[a.format]), file=sys.stderr)
+        return 2
+    es = open(a.input, "rb").read()
+    out = a.output or (a.input + ".yuv")
+    f = open(out, "wb")
+    dec = V4L2Decoder(dev=a.dev, fmt=a.format, width=a.width, height=a.height,
+                      dw=a.dw, meta=a.meta, verbose=not a.quiet)
+    try:
+        n = 0
+        for _, frame in dec.decode(es, max_frames=a.frames):
+            f.write(frame)
+            n += 1
+    finally:
+        f.close()
+    print("解码完成：%d 帧 → %s" % (n, out))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

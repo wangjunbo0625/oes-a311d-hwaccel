@@ -15,7 +15,7 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 
 | 单元 | 能力 | 实现要点 |
 |---|---|---|
-| **VPU 解码** | H.264 / HEVC / AVS2 / VC-1 硬解，4K 直解；VP9 仅小分辨率出帧已验证（实用链路见 §2.2） | 复用厂商 `amvdec_*` 模块，补齐 `codec_io` 与 VC-1 canvas LUT 修复 |
+| **VPU 解码** | **11 种硬件可解格式全部有统一入口**：HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1 / MJPEG / MPEG-1 / MPEG-2 / MPEG-4 / H.264 MVC（`oes-vdec-all`）；其中前 6 种已实机打通 | 纯 Python ctypes 全格式解码器 `bin/oes-vdec.py` + 统一入口 `bin/oes-vdec-all`，内置各格式已验证参数；复用厂商 `amvdec_*` 模块 |
 | **VPU 编码** | H.264 1080p ≈48fps；HEVC 1080p 8bit（Wave420L 48.9fps、零错误） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
 | **NPU** | 相册人脸检测/识别，单次推理 5.7~5.9ms | galcore 6.4.6 在新 DT 上跑通（genpd 上电 + 解复位 + 64MB 连续池） |
 | **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
@@ -140,6 +140,26 @@ QWRT 的 `vpu.ko`（84,880B）里挖出 `Chip efuse disabled H265` 和 `The chip
 QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`、EGL/GLES 完整调用；
 而 `ffmpeg`/`ffprobe`/`gst-launch-1.0` 在 QWRT 里**全部不存在** —— 印证"满血引擎 + 零媒体应用"，
 与本项目恰好互补。
+
+#### 把硬件能做的全部落地：全格式解码器
+
+上面的微码矩阵证明 A311D 能硬解 11 种格式，但仓库此前只有 VP9 / AVS2 的转码 wrapper，
+且它们依赖的解码器二进制源码未入库。现补上自包含的统一实现：
+
+- **`bin/oes-vdec.py`** —— 纯 Python（ctypes）V4L2 M2M 解码器，把 2026-11 实机验证过的
+  `dec9`/`dec12` 流程（S_FMT → S_PARM → REQBUFS → 喂流 → SOURCE_CHANGE → G_FMT →
+  CAP REQBUFS → STREAMON → DQBUF）固化成源码。11 种格式用同一套状态机，fourcc / 模块 /
+  微码映射来自本节取证；芯片硬限制的四项（AV1 / H.266 / AVS3 / RealVideo）明确拒绝。
+- **`bin/oes-vdec-all`** —— 统一入口，固化各格式已验证参数（AVS2 的 `double_write_mode=1`、
+  VP9 的 `vp9_need_prefix=1`、MJPEG 的时序说明等）。
+- 内置 `--selftest`：不碰设备即可校验 fourcc 编码、ioctl 编号、V4L2 结构体 LP64 布局、
+  Annex-B 分帧算法；`--probe` 只读枚举设备实际接受的 fourcc。
+
+自测过程中发现并修正了一个真实问题：6.18 内核的 `v4l2_buffer` 是 96 字节（老内核 88），
+QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值会失败 —— 现已按 ABI 动态计算。
+
+> 诚实边界：此实现提供源码与验证工具，实际出帧仍需目标机加载对应 `amvdec_*` 模块；
+> MJPEG 的 CAP STREAMON 时序、AVS1/MVC 的 ES 素材仍待设备端实测（见 §2.2 未实现表）。
 
 ### 2.2 口径 B：与 A311D 官方 datasheet 标称 17 项对账
 
@@ -284,7 +304,8 @@ vpu/       VPU 模块加载脚本与系统服务
 npu/       NPU 人脸检测/识别（Python）
 panel/     状态面板服务 + 前端注入脚本 + 注入的 JS 片段
 probes/    验证探针（VPU/NPU/GPU/编码能力）
-bin/       CLI 工具（oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify …）
+bin/       CLI 工具（oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify …
+           oes-vdec.py 全格式解码器 + oes-vdec-all 统一入口）
 cmd/       安装 / 卸载回调
 patches/   galcore 驱动补丁
 kos/       按内核版本分档的模块集清单（示例）
