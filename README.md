@@ -84,9 +84,15 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **AVS3 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **杜比视界 / HDR10+ / CUVA** | ⚠️ **DV 解码+RPU 元数据透传：双方模块同源、能力相同**（反编译证实，见 §2.6）；本机合成/显示两端都做不了 | 已具备与 QWRT 相同的内核 DV 通路（`vdec_set_dv_metawithel` / `aml_bind_dv_buffer` / `"DolbyVision":true`）；真 DV 输出受 eFuse+P010+HDMI 禁用限制，另提供 `--dovi-bl` 基础层降级 |
 | **HEVC 10bit 编码** | ❌ 驱动输出格式限制 | 驱动 OUTPUT 格式只到 8bit |
-| **H.264 多路编码** | ⚠️ 工程缺口 | QWRT 三路并发，我们单路 |
-| **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍 |
+| **H.264 多路编码** | 📦 调度器源码就绪 | QWRT 靠 `amvenc_multi` 三路并发；单核心无法真并发，已实现用户态轮转调度 `bin/oes-venc-multi.py`（互斥锁+CMA 预算+公平轮转），本地模拟 18 项断言 PASS。1080p 三路均分 16fps（低于 30 需丢帧），720p 两路可达 45fps。设备端未实测 |
+| **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍。闭源库需设备端配套，纯本地无解 |
+| **JPEG 编码用户态入口** | 📦 源码就绪 | `jpegenc.ko` 是 legacy ioctl 字符驱动（非 V4L2），已按官方 5.15 BSP 源码 + QWRT 反编译实现 `bin/oes-jpegenc.py`（magic 'J'、9 条 ioctl、精确 request 结构），本地协议自测 PASS。设备端 A311D 未必 probe 出 `/dev/jpegenc`，提供 `--probe` 只读探测 |
+| **HDR10+ / CUVA 元数据解析** | 📦 源码就绪 | QWRT 有 `aml_bind_hdr10p_buffer` / `config_cuva_buf` 完整内核通路；已实现用户态 SEI 解析 `bin/oes-hdr-meta.py`（ST 2094-40 + HDR Vivid T.35，含 HDR10+→Vivid 转换），构造样例 20 项断言 PASS。显示合成两端都无 HDMI，仅解析层 |
 | **GE2D 2D 加速 / 硬件 DW 降采样** | ➖ 双方都没有 | 飞牛 DTB 无 ge2d 节点不 probe；QWRT 也没这个 `.ko` |
+
+> **工程缺口本地落地（2026-12-09）**：上表三个 📦 项在"不动设备"前提下完成源码 + 本地自测，
+> 但均未打进 fpk、也未做设备端实帧验收。两个 ⚠️ 项（Mali 闭源栈、4K50 硬件 tonemap）
+> 需设备端配套或硬件管线，纯本地无解，如实保留。详见交付报告。
 
 #### 附：QWRT 拆包取证（2026-12-09，一手证据）
 
