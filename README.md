@@ -31,10 +31,13 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 先给判定：
 
 1. **芯片层面真正做不到的只有 4 项**：AV1、H.266/VVC、AVS3、RealVideo。前三个是微码里根本没有
-   g12a（A311D）版本，最后一个是厂商没在这个 build 发驱动。
+   g12a/g12b（A311D）版本，最后一个是厂商没在这个 build 发驱动。
 2. **其余当年判"做不到"的，全是工程问题**——驱动栈、微码版本、时序、用户态入口，而且大部分后来都补上了。
 3. **"硬件边界"这个词已改成"当前驱动栈边界"**：QWRT 证明了 A311D 的硅上限比我们用的开源栈高得多，
    差距是可补的，不是硅限制。
+
+> **本节所有判定都有一手取证支撑**（2026-12-09 对 QWRT 固件镜像解包 + 设备只读复核），
+> 取证方法和微码矩阵见本节末尾 **§2.1 附：QWRT 拆包取证**。
 
 ### 2.1 口径 A：与 QWRT（原厂驱动满血固件）对比
 
@@ -45,9 +48,9 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 
 | 结论 | 说明 |
 |---|---|
-| **模块层面没有差距** | AVS2 / AVS3 / H266 / H264MVC / AV1 的 `.ko` 飞牛 4518 个模块全量树里全都有，vermagic 也匹配 |
+| **模块层面没有差距** | AVS2 / AVS3 / H266 / H264MVC / AV1 的 `.ko` 在 QWRT 与飞牛两边都在（QWRT 解包 335 个 `.ko`，vermagic 全为 `6.18.51`） |
 | **差距在"是否加载 + 微码是否可执行"** | 原厂一个额外解码器都没启用 |
-| **真正的硬边界是芯片** | AV1 / H.266 / AVS3 的微码没有 g12a 版本 ⇒ A311D 硬件做不到 |
+| **真正的硬边界是芯片** | AV1 / H.266 / AVS3 的微码没有 g12a/g12b 版本 ⇒ A311D 硬件做不到（见 §2.1 附的微码矩阵） |
 
 **分维度对照**
 
@@ -56,7 +59,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **解码** | 原厂 `amvdec_*_v4l` 全栈：10bit 高效解、杜比视界双层、HDR10+/CUVA、AV1、H.266、AVS2/3、MVC | 开源 v4l2，8bit 强（HEVC 720p 281fps / 1080p 158fps / 4K 55fps；H.264 720p 约 78fps） | **大**——缺的正是高端格式 |
 | **编码 H.264** | `amvenc_multi` 多路并发，三路时钟 | 自研 `oes_venc_m2m` 单路，2.57× 实时 | 中——差在并发数 |
 | **编码 HEVC** | `vpu.ko` 有 `Chip efuse disabled H265` 检查，同样判死 | 早期也 `-EINVAL`；现已突破（Wave420L 1080p 48.9fps、零错误） | 从"平"变**我们领先** |
-| **GPU / OpenCL** | 原厂 `libMali.so` 51MB，OpenCL + Vulkan + EGL + GLES | panfrost + rusticl，img2vec 上纯 GPU 比纯 CPU 还慢 3× | **大** |
+| **GPU / OpenCL** | 原厂 `libMali.so` 48.9MB（实测），OpenCL 411 处符号 + Vulkan 17 处 + EGL/GLES 完整 | panfrost + rusticl，img2vec 上纯 GPU 比纯 CPU 还慢 3× | **大** |
 | **NPU** | galcore + TFLite 2.14 + TIM-VX，通用推理，宣称 CPU 3× | galcore + acuitylib，人脸专用 det 153ms(6.4×) / rec 47ms(19×) | 口径不同：通用它强，人脸我们强 |
 | **应用层** | ffmpeg / gstreamer / 影视 / 相册**全无** | 全栈 NAS | **压倒性** |
 
@@ -84,6 +87,59 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **H.264 多路编码** | ⚠️ 工程缺口 | QWRT 三路并发，我们单路 |
 | **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍 |
 | **GE2D 2D 加速 / 硬件 DW 降采样** | ➖ 双方都没有 | 飞牛 DTB 无 ge2d 节点不 probe；QWRT 也没这个 `.ko` |
+
+#### 附：QWRT 拆包取证（2026-12-09，一手证据）
+
+上表的判定不是规格书推测，是对 QWRT 固件镜像解包后的实测取证（全程只读，设备网关业务未受影响）。
+镜像 `qwrt.img` 326MB →  squashfs 系统区解出 4,315 文件 / 440MB，内核 `6.18.51`，
+DTB 的 `compatible` 明确 A311D = **g12b**。
+
+**铁证 1 — 微码格式 × CPU 前缀矩阵（决定性证据）**
+
+微码全部打在单个 `video_ucode.bin`（不是按格式分文件），用 `strings` 提取 116 个 `.bin` 条目名，
+按 CPU 前缀分组。**A311D 看的只有 g12a/g12b 两列**：
+
+| 格式 | 微码出现的 CPU 前缀 | A311D(g12a/g12b) |
+|---|---|---|
+| HEVC | g12a, gxl, sc2, sm1, t3, t5d, t7… | ✅ |
+| H.264 | g12a, gxl, gxm, sm1, tm2 | ✅ |
+| VP9 | g12a, gxl, sm1, t3, t5d, tm2… | ✅ |
+| VC-1 | g12a, gxl, sm1, tm2 | ✅ |
+| AVS2 | g12a, t7 | ✅ |
+| AVS1/AVS | g12a, gxl, gxm, sm1, t7, tm2 | ✅ |
+| MJPEG | g12b, gxl | ✅ |
+| **AV1** | s4, s4d, sc2, t3, t5d, t7, tm2, xs4… | ❌ **无 g12a/g12b** |
+| **H.266 / AVS3** | 完全没有条目 | ❌ |
+| MPEG-1/2 | gxl, sm1, tm2（无 g12a） | ⚠️ 见下方说明 |
+| H.264 MVC | gxl, gxm, sm1, tm2（无 g12a） | ⚠️ 见下方说明 |
+
+g12a/g12b 微码条目只有 9 个：`g12a_avs2_mmu.bin`、`g12a_h264_multi.bin`、
+`g12a_h264_multi_mmu.bin`、`g12a_hevc.bin`、`g12a_hevc_mmu_swap.bin`、`g12a_vc1.bin`、
+`g12a_vp9.bin`、`g12a_vp9_mmu.bin`、`g12b_mjpeg_multi.bin` —— 没有一条 av1/h266/avs3。
+设备端 `/lib/firmware/video/video_ucode.bin` 扫出的 g12a/g12b 条目**与 QWRT 一字不差**，
+证明这是芯片/微码层面的边界，不是我们打包的问题。
+
+> ⚠️ **微码条目命名 ≠ 实际不可解**：MPEG-1/2、H.264 MVC 的微码条目按 gxl/sm1 命名、无 g12a 前缀，
+> 但 §2.2 的实测里 `MPG1`/`MPG2` 各出 5 帧、`M264` 硬编可用。说明微码条目名只是历史命名，
+> 驱动有兼容路径。所以这两项标"⚠️ 缺素材/未逐一实测"，**不标"芯片硬限制"**。
+
+**铁证 2 — 模块层面没有差距**
+
+AV1/H266/AVS3 的 `.ko` 两边都在（QWRT：av1 五个变体、avs3 两个、h266 两个；设备端完全一致），
+只是没有对应 g12a 微码、加载了也解不了。唯一的编码差距是 QWRT 有 `amvenc_multi`（三路并发），
+我们用自研 `oes_venc_m2m`（单路）。
+
+**铁证 3 — HEVC 编码：QWRT 自己当年也判死（重要反转）**
+
+QWRT 的 `vpu.ko`（84,880B）里挖出 `Chip efuse disabled H265` 和 `The chip is not support hevc encoder`
+——连满血原厂固件都因 eFuse 检查判 H.265 编码不可用。我们 v6.2.16 修 `oes_vcopy2` 物理地址范围后
+真正突破了（见第三节根因 3），这一点**反而领先 QWRT**。
+
+**铁证 4/5 — GPU 库与用户态**
+
+QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`、EGL/GLES 完整调用；
+而 `ffmpeg`/`ffprobe`/`gst-launch-1.0` 在 QWRT 里**全部不存在** —— 印证"满血引擎 + 零媒体应用"，
+与本项目恰好互补。
 
 ### 2.2 口径 B：与 A311D 官方 datasheet 标称 17 项对账
 
@@ -128,7 +184,9 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **H.264 MVC 解码** | ⚠️ 缺 ES 素材 | 模块在，fourcc 走 `H264` |
 | **MJPEG 解码** | ⚠️ 时序未调 | fourcc 已接受，只差 CAP STREAMON |
 | **VP9 硬解** | ⚠️ 缓冲分配失败 | 初始化成功但把 1280×720 报成 1920×1088，需查 superframe 解析 / capture 尺寸 |
-| **AVS1 / VC1 / MPEG 系列** | ⚠️ 微码 CPU 覆盖不全 | 模块在，微码只有 gxl/gxm/sm1 版本，未逐一实测 |
+| **AVS1 / AVS+** | ⚠️ 缺 ES 素材 | g12a 微码在（见 §2.1 附），只缺测试素材，未逐一实测 |
+| **VC-1** | ✅ 已打通 | g12a_vc1.bin 在；`VC1G` 实测出 2 帧，模块名与微码名不同（模块 `amvdec_vc1`、微码 `g12a_vc1`） |
+| **MPEG-1/2** | ⚠️ 微码无 g12a 命名 | 条目按 gxl/sm1 命名，但 §2.2 实测 `MPG1`/`MPG2` 各出 5 帧，属兼容路径，非芯片硬限制 |
 
 ### 2.3 两个口径的关系
 
