@@ -74,7 +74,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 
 - ✅ **HEVC 10bit 硬解（8bit 出口）**：需 `LD_PRELOAD=lib/oes_vdec_fix.so`
   （否则 capture 协商成 `yuv420p10le` 后零帧）。实测 1080p 103fps / 4K 32fps（详见 §2.8）
-- ✅ **Mali-G52 OpenCL**：系统栈全废，但用同芯片 `libMali.so` 作 ICD 后可用，
+- ✅ **Mali-G52 OpenCL**：系统自带图形栈不可用，改用同芯片 `libMali.so` 作 ICD 后可用，
   1080p tonemap 184~204fps（详见 §2.7）
 - ✅ **AVS2 硬解**：832×480 38.8fps。三步缺一不可：`modprobe amvdec_avs2_v4l` + **QWRT 版**
   `avs2_mmu` 微码（CE 版会卡 `timeout_process pc 0x760/0x763`）+ `S_PARM` 把 `double_write_mode`
@@ -101,7 +101,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 > **上机验证（2026-12-09，设备 OES / fnOS 6.3.0 / 6.18.18.c1278-trim）**：
 > 上一版三个 📦 项已全部上机验证 —— **多路编码与 HDR 元数据两项实机可用**（见上行实测数据），
 > **JPEG 编码实机确认不可用**（DT 无节点，probe 不触发，非软件能补）。
-> 两项"本地无解"也重新验证：**Mali OpenCL 已打通**（关键是用同芯片 `libMali.so` 绕过坏掉的系统栈），
+> 两项"本地无解"也重新验证：**Mali OpenCL 已打通**（关键是用同芯片 `libMali.so` 作 ICD，不依赖系统图形栈），
 > **4K50 仍受限制**：不是 tonemap，而是 4K 10bit 硬解吞吐只有 32fps（见 §2.8）。全程未重启、未动 `oes-vencd`、未覆盖系统库。
 
 #### 附：QWRT 拆包取证（2026-12-09，一手证据）
@@ -149,7 +149,7 @@ AV1/H266/AVS3 的 `.ko` 两边都在（QWRT：av1 五个变体、avs3 两个、h
 
 QWRT 的 `vpu.ko`（84,880B）里挖出 `Chip efuse disabled H265` 和 `The chip is not support hevc encoder`
 ——连满血原厂固件都因 eFuse 检查判 H.265 编码不可用。我们 v6.2.16 修 `oes_vcopy2` 物理地址范围后
-真正突破了（见第三节根因 3），这一点**反而领先 QWRT**。
+真正突破了（见第三节·编码），这一点**反而领先 QWRT**。
 
 **铁证 4/5 — GPU 库与用户态**
 
@@ -354,7 +354,7 @@ oes-vdec-all -D -i dv.h265                              # 等价入口
 
 ### 2.7 GPU OpenCL：系统栈是坏的，但 Mali-G52 能救活（2026-12-09 实机验证）
 
-**先纠正常见误解**：不是"这台机器没有可用的 GPU 计算"，而是**系统预装的图形栈全废了**。
+**先明确一点**：这台机器有 GPU 计算能力，障碍在**系统预装的图形栈不可用**。
 
 | 检查项 | 实测结果 |
 |---|---|
@@ -471,78 +471,80 @@ oes-gpu-ocl.sh bench
 
 ---
 
-### 2.9 应用本体（fpk）的四个界面问题与修复（2026-12-09，v6.3.1）
+### 2.9 应用入口与面板
 
-能力都通了之后，剩下的坑全在"应用壳"这一层。四个问题表现形式完全不同，真根因都不在业务代码里：
+飞牛的应用入口不是端口，而是 **unix socket**：数据库 `app_service.gateway_socket` 指向
+`/var/apps/<app>/target/app.sock`，nginx 的 `location /app/` 交给 `trim_http_cgi` 转发。
+因此面板用 `UnixThreadingHTTPServer` 监听该 socket；`service_url` 只对 `open_type=url` 的入口有效。
 
-| 现象 | 真根因 | 修复 |
-|---|---|---|
-| 桌面点「打开」→ **Bad Gateway** | 飞牛的应用入口走 **unix socket**（DB `app_service.gateway_socket`，nginx `location /app/` → `trim_http_cgi`），不是 `:9099` 端口。三个原因叠加：① panel 早于数据盘挂载启动，socket 建在根分区同名目录，`/vol1` 挂载后被遮蔽 ⇒ **孤儿 socket**（`ss -xlp` 的 inode ≠ `stat` 的 inode）；② `request_queue_size` 默认 **5**，nginx 并发一满就 `Connection refused`；③ 进程退出后没人拉起 | `ExecStartPre` 轮询 `mount \| grep -q " /vol1 "`（最长 180s）+ 启动前 `rm -f` 残留 socket；`request_queue_size = 128`；`Restart=always` |
-| 版本号显示 **6.2.16 / 6.3.0**（实际 6.3.1） | `local_version()` 优先读 `/var/apps/<app>/manifest`，而那是**历史版本的陈旧副本**；且安装脚本从不安装 `VERSION` 文件 | 新增 `/usr/local/oes-hwaccel/VERSION` 作为权威来源并置顶读取；安装回调补 `install -m 0644 "$T/VERSION" "$BASE/VERSION"` |
-| 「检查更新」报 **`Expecting value: line 1 column 1 (char 0)`** | 这是 **Python `json.loads('')` 的报错**，不是前端 JS：`curl` 拉 GitHub 失败返回空串，旧代码直接把异常原文塞给前端 | 空响应 / 非 JSON / 限流统一转中文提示（如「网络不通或超时（GitHub 无响应）」），并加 `User-Agent`；失败时仍正确显示本地版本号 |
-| 「下载报告 txt」永远拿到**历史旧文件** | `oes-hwcheck.py` 的 `--json` 分支只 `print`、**从不落盘**，而面板正是用 `--json` 调用；`/api/hwcheck/report` 又只会读那个从未更新的文件 | 检测脚本两种模式都落盘；下载接口改为优先返回本轮内存结果并回写文件 |
+实现方式：
 
-**验证**：修复后实测下载到的报告为 `生成时间 2026-12-09 16:57:59 / 包版本 6.3.1 / 全通 25-1-0`，
-socket 返回 `HTTP/1.0 200 OK`，nginx 由 502 变 302，`current=6.3.1 need_update=False error=''`。
+| 关注点 | 做法 |
+|---|---|
+| **启动顺序** | socket 位于数据盘 `/vol1`（dm-raid + btrfs，开机约 2.5 分钟挂载）。服务在 `ExecStartPre` 里轮询 `mount` 确认 `/vol1` 就绪（最长 180s），并在监听前清理同路径残留 socket，保证监听句柄与磁盘上的文件是同一个 |
+| **并发** | `request_queue_size = 128`（默认 5 个排队位不足以承载 nginx 并发），`Restart=always` 保持自愈 |
+| **版本来源** | 以 `/usr/local/oes-hwaccel/VERSION` 为权威，安装期由回调写入；读版本只按此来源 |
+| **检测报告** | `oes-hwcheck.py` 的人读输出与 `--json` 输出**都落盘**；`/api/hwcheck/report` 优先返回当次结果并回写文件，下载到的就是最新一份 |
+| **检查更新** | 读 GitHub Releases 的 `/releases/latest`；网络失败、非 JSON、限流统一转成可读提示，失败时仍显示本地版本 |
 
-> ★ **最容易踩的坑：`/usr/local/oes-hwaccel` 每次开机会被 fpk 载荷重新部署。**
-> 手工改运行时目录只在本次开机有效，重启/重装即回退。**任何脚本、服务、面板改动都必须进 fpk 再重装**，
-> 否则白改——本次就是改完运行时被重启覆盖，最后重打两次包才固化下来。
+## 三、实现方法
 
+这一节只讲**怎么做到**，结构上按"每个加速单元一条通路"展开。
 
-## 三、为什么需要这套东西
+### 1. NPU：把 galcore 接到 6.18 的电源与内存模型上
 
-fnOS 自带的内核与驱动只保证"系统能跑"，硬件加速链路在新内核上有多处断裂。
-本项目逐条定位并修复，其中几条根因具有普遍参考价值：
+- **上电时序**：6.18 由 genpd 管理 NNA 电源域。驱动取 `pm_runtime_get_sync` 之后必须显式解复位
+  （`devm_reset_control_get_optional_shared(dev, NULL)` + `reset_control_deassert()`），
+  即"上电 → 解复位 → 访问寄存器"；缺少解复位会直接总线异常。
+- **连续内存**：6.18 的 `dma-direct` 单次连续分配受 `MAX_ORDER` 限制（4MB），64MB 池改用
+  `dma_alloc_attrs(..., DMA_ATTR_FORCE_CONTIGUOUS)`；并补回被 `#ifndef NO_DMA_COHERENT`
+  条件编译剔除的 `dma` allocator，使多页连续分配有 allocator 可接。
+- **加载参数**：`sRAMRequested=1 sRAMBases=0xFF000000 sRAMSizes=0x100000 contiguousSize=0x4000000
+  mmu=0 powerManagement=0`，`nanoqFreq=667MHz`。
+- **产物与分档**：Vivante gcHAL 6.4.6.2.5.3.2 + `patches/galcore-6.4.6-amlogic.patch`，
+  按内核版本放进 `kos/<tag>/`，安装时按 vermagic 选择，不匹配则整档降级。
 
-### 1. galcore(NPU) 在 6.18 新 DT 上加载即挂死
+### 2. 编码：自研 V4L2 m2m 前端 + 用户态守护进程
 
-新内核的 NNA 电源域交给 **genpd** 管理，DTB 只给 NPU 一个 memory resource。原厂商驱动走的是
-"手动写 HHI 寄存器上电"的老路径，于是出现三重问题：
+- **内核侧**：`oes_venc_m2m` 对外提供标准 V4L2 m2m 接口（`/dev/video0`），因此 ffmpeg 直接用
+  `-c:v h264_v4l2m2m` 即可；HEVC 走 Wave420L 上电链（`oes_fclk_on` / `oes_wave_on2` / `oes_vcopy2`）。
+- **用户态**：`oes-vencd` 负责会话与缓冲管理；驱动支持多实例并发打开，硬件内部时分复用
+  （并发实测见 §2.8）。
+- **就绪闸门**：编码器电源域、父时钟、隔离按序就绪后写入状态文件；守护进程以该文件为闸门，
+  未就绪直接返回 `-ENODEV`，不触碰寄存器。
+- **写通道范围**：用户态拷贝通道的可写物理范围设为 `0x40000000` 起 `0xc0000000`，
+  覆盖 1GB~4GB，以适配 896MB 动态 CMA 池。
+- **分段转码**：单条 ffmpeg 串"硬解 + 硬编"会争用 m2m 与 CMA，因此 `oes-transcode` 按
+  解码 → 中段（tonemap/缩放）→ 编码三段流水线组织。
 
-- `pm_runtime_get_sync` **只供电、不解复位** —— DT 有 `resets` 但 `reset-names` 为空，必须
-  `devm_reset_control_get_optional_shared(dev, NULL)` + `reset_control_deassert()`；
-  少了这一步，一访问 NPU 寄存器就**整机重启**；
-- 6.18 的 `dma-direct` 只走 `alloc_pages`，单次连续分配被 `MAX_ORDER` 卡在 **4MB**；
-- 最隐蔽的一条：`allocatorArray[]` 里的 `dma` 分配器被 `#ifndef NO_DMA_COHERENT`
-  静默剔除，数组实际只有 4 项，**多页连续分配没有任何 allocator 能接**。
+### 3. 解码：一套状态机覆盖 11 种格式
 
-修复见 `patches/galcore-6.4.6-amlogic.patch`（397 行），核心是：时钟名双兼容、
-`Getpower_99/Downpower_99` 走 genpd、加 reset control、`DMA_ATTR_FORCE_CONTIGUOUS`、补回 dma allocator。
+- `bin/oes-vdec.py`（ctypes）+ `oes-vdec-all`：所有格式共用
+  `S_FMT → S_PARM → REQBUFS → 喂流 → SOURCE_CHANGE → G_FMT → CAP REQBUFS → STREAMON → DQBUF`，
+  fourcc / 模块 / 微码映射取自 §2.1 的微码矩阵；芯片不支持的格式在入口直接拒绝。
+- **10bit 出口**：预加载 `lib/oes_vdec_fix.so`，让 capture 固定协商到 8bit 出口。
+- **DV 片源**：剥掉 HEVC NAL 62（RPU）与 63（EL）后按 Main10 基础层解（`--dovi-bl`）。
 
-### 2. NPU 面板恒显 20% 的假读数
+### 4. GPU 计算：把 Mali 注册成 OpenCL ICD
 
-`debugfs/galcore/load` 的公式是 `(total - idle) * 100 / total`，读硬件 profiler 的 cycle 计数器。
-在 `powerManagement=0` + genpd 路径下这个计数器不工作，读到的是无效值，面板就显示了一个
-随机跳动的假百分比。用 `clients`（无用户态客户端）、`idle`（Off=0/Idle=0）、
-`/proc/interrupts`（中断冻结）、`meminfo`（显存未分配）四条证据即可判定"没人在用"。
+- OpenCL 不需要 EGL、也不需要 `/dev/dri`：把同芯片的 `libMali.so` 放进 `$BASE/mali`，
+  建 `libOpenCL.so.1 → libMali.so` 软链与 `mali.icd`，以 `OCL_ICD_VENDORS` 指向该目录即可枚举到
+  Mali-G52 / OpenCL 3.0，走 kbase。
+- **安装期部署**：`install_callback` 自动完成上述步骤并 `clinfo -l` 自检；`oes-ocl-run` 优先
+  libMali，无则回落 rusticl。全程不覆盖系统库，卸载只删该目录。
 
-补丁里加了守卫：无客户端时直接输出 0%，且不触碰 profiler。
+### 5. 前端：不改原厂文件的注入
 
-### 3. 编码器写入视频保留内存被范围检查拒绝
+- `trim_nginx` 对 `index.html` 有完整性监视，因此**不修改它**：注入走"整目录换名 `-oesNN`"、
+  替换 chunk 文件名，只在语句边界追加可选分支，由开机服务在 nginx 启动前完成切换。
+- 资源管理页新增 VPU 页签、GPU/VPU 对半环与桌面磁贴，数据由面板的 JSON 接口提供；
+  桌面「打开」进入硬件全通检测面板。
 
-codec-mm 是一个 **896MB 动态 CMA 池**，VPU 分配的缓冲物理地址是浮动的（实测 `0x7f114000`）。
-而用户态拷贝通道 `oes_vcopy2` 把可写范围写死在 `0xa3000000` 起 100MB，合法地址被判越界 ⇒
-`vdi_write_memory` 返回 `-EINVAL` ⇒ 每帧 `-EIO`。
+### 6. 打包与载荷组织
 
-修法是把 `phys_base/region_size` 放宽到 `0x40000000/0xc0000000`（覆盖 1GB~4GB）。
-
-### 4. 编码器上电时序（曾导致 7 次整机挂死）
-
-编码器电源域未上电 + 父时钟未使能 + 隔离未解除时，`/dev/HevcEnc` **仍能 open 并写寄存器**，
-后果是 AXI 总线挂死：整机楔死、无日志、`rmmod` 也挂，只能断电。
-
-三层修复：上电模块装进系统盘不依赖数据盘挂载时序；服务依赖顺序改正为
-`Before=oes-venc-enc`；守护进程增加硬闸门 —— 状态文件缺失就返回 `-ENODEV`，**绝不碰设备**，
-最坏情况只是 HEVC 降级，不会把机器搞死。
-
-### 5. 前端注入：不碰原厂文件的改法
-
-fnOS 的 `trim_nginx` 对 `index.html` 有完整性监视，一改就自行退出（全站断 8~17 秒）。
-所以注入走的是"整目录换名 `-oesNN` + 换 chunk 文件名"的方式，只在语句边界追加可选分支，
-不改原函数体。详见 `panel/oes-www-patch.py`。
-
----
+- fpk 为 gzip tar：`manifest` / `ICON*.PNG` / `cmd` / `config` / `app.tgz`。
+- `kos/<tag>/` 按内核版本存放模块，安装期覆盖同路径后再做 ABI 预检。
+- 载荷部署到 `/usr/local/oes-hwaccel`，`VERSION` 由安装回调写入，作为版本权威来源。
 
 ## 四、目录结构
 
@@ -561,7 +563,7 @@ bin/       CLI 工具（oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify …
 cmd/       安装 / 卸载回调
 patches/   galcore 驱动补丁
 kos/       按内核版本分档的模块集清单（示例）
-docs/      构建、踩坑、版本史（能力边界与未实现清单在本 README §二）
+docs/      构建说明、工程注意事项、版本史（能力边界与未实现清单在本 README §二）
 ```
 
 ## 五、编译
@@ -609,19 +611,81 @@ ffprobe /tmp/t.hevc
 
 ---
 
-## 七、免责声明
+## 七、版本历史
+
+> 默认展开最新版本，其余版本点击展开。
+
+<details open>
+<summary><b>v6.3.1</b> · 2026-12-09 · GPU OpenCL 安装即生效</summary>
+
+- **GPU OpenCL 随包装好**：安装期自动把同芯片 `libMali.so` 部署为 OpenCL ICD（走 kbase，不需要 `/dev/dri`），
+  `oes-ocl-run` 优先 libMali；实测 Mali-G52 / OpenCL 3.0，1080p tonemap 4.9~5.4ms、4K→1080p 缩放 3.3ms。
+- **应用入口与面板**：unix socket 就绪等待（`/vol1` 挂载后监听）、`request_queue_size=128`、`Restart=always`。
+- **版本号**：以 `/usr/local/oes-hwaccel/VERSION` 为权威来源，安装期写入。
+- **检查更新**：GitHub 拉取失败改为可读提示，不再抛出异常原文。
+- **检测报告**：`--json` 模式同样落盘，面板下载即为最新一份。
+
+</details>
+
+<details>
+<summary><b>v6.3.0</b> · 2026-12-08 · 去风扇版 / 内置硬件全通检测</summary>
+
+- 风扇接管移出主包，改为独立「OES 风扇管控」应用（不再接管厂商风扇守护与内核温控）。
+- 内置硬件全通检测面板：桌面打开 → 开始检测 → 脱敏 txt 报告落到 Download 目录。
+- GPU 判据改为 `/dev/mali0` + `gpuinfo` + `mali_kbase`，桌面图标与「打开」正常。
+- Web 桌面内嵌打开（`/app/trim.hwaccel-a311d/panel/`），不再依赖 `:9099`。
+
+</details>
+
+<details>
+<summary><b>v6.2.16</b> · 2026-12-03 · HEVC 硬编在 c1278 打通</summary>
+
+- 三个上电模块（`oes_fclk_on` / `oes_wave_on2` / `oes_vcopy2`）按 c1278 重编，放进 `kos/c1278/vpu/hevc/`。
+- 用户态拷贝通道的物理地址范围由固定 `0xa3000000`/100MB 放宽到 `0x40000000`/`0xc0000000`，
+  适配 896MB 动态 CMA 池；实测 1080p 60 帧 85KB 出流、零编码错误。
+
+</details>
+
+<details>
+<summary><b>v6.2.15</b> · 2026-12-02 · NPU galcore 6.4.6 在新内核可用</summary>
+
+- galcore 移植到 6.18：genpd 上电 + 显式解复位、`DMA_ATTR_FORCE_CONTIGUOUS` 连续分配、
+  补回条件编译剔除的 `dma` allocator；64MB 连续池一次分配成功。
+- 加载参数固化（`sRAMRequested=1` / `contiguousSize=0x4000000` / `nanoqFreq=667MHz`），
+  以 `kos/<tag>/` 分档，避免参数与内核版本错配。
+
+</details>
+
+<details>
+<summary><b>v6.1.x / v6.2.x 早期</b> · 2026-11 ~ 12 · 编解码与 NPU 基础能力</summary>
+
+- 全格式 V4L2 M2M 解码器（11 种格式统一入口）、AVS2 / VC-1 打通、10bit HEVC 出口修正。
+- 多路 H.264 并发编码（720p 2~3 路、1080p 1 路）、HDR10+ / CUVA 元数据解析、CPU 识别修正。
+- 相册人脸检测/识别接 NPU（单次推理 5.7~5.9ms）。
+
+</details>
+
+<details>
+<summary><b>v5.x 及更早</b> · 2026-10 之前 · 平台适配起步</summary>
+
+- 建立 fpk 交付形态与安装/卸载回调、按内核版本分档加载模块、DPLL 类模块的 ABI 预检。
+- VPU 解码/编码通路与相册转码的最初版本。
+
+</details>
+
+## 八、免责声明
 
 本项目会修改系统内核模块、设备树与系统服务，**存在导致设备无法启动的风险**。所有改动请先在
 可恢复的设备上验证，并自行备份 `/boot` 与 `/lib/modules`。作者不对任何数据丢失或设备损坏负责。
 
-## 八、接手开发
+## 九、接手开发
 
 本仓库是**源码与方法**，不是可安装的发行包。要动手，先读这三份：
 
 | 文档 | 内容 |
 |---|---|
 | [`docs/BUILD.md`](docs/BUILD.md) | 从源码到 fpk 的完整链路：载荷结构、manifest 规则、编译、打包、验证 |
-| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 踩坑清单。**动手前先读**，尤其是「测试方法」那一节 |
+| [`docs/PITFALLS.md`](docs/PITFALLS.md) | 工程注意事项（含测试方法），动手前建议先读 |
 | [`docs/VERSIONS.md`](docs/VERSIONS.md) | 版本史、能力边界、已知未解决问题 |
 
 `packaging/` 下有一份真实可用的 `manifest` 和参数化打包脚本 `pack.sh`。
@@ -653,7 +717,7 @@ BASE=/path/to/payload OUT=/path/to/output bash packaging/pack.sh
 sudo ./probes/oes-vpu-verify.sh
 ```
 
-## 九、许可证
+## 十、许可证
 
 - 本项目自研代码：**GPL-2.0**（内核模块必须与内核许可兼容）
 - `patches/` 下的补丁作用于 Vivante galcore（GPL-2.0），遵循上游许可
@@ -661,4 +725,4 @@ sudo ./probes/oes-vpu-verify.sh
 
 ---
 
-**致谢**：Linux kernel、Vivante gcHAL 6.4.6、V4L2 mem2mem 框架，以及所有把踩坑记录写下来的人。
+**致谢**：Linux kernel、Vivante gcHAL 6.4.6、V4L2 mem2mem 框架，以及所有把工程细节公开写下来的人。
