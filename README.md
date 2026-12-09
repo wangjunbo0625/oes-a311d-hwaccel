@@ -9,6 +9,11 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 > 包含内核模块源码、galcore 驱动补丁、V4L2 编码前端、守护进程、前端注入脚本与验证探针。
 > 目标平台是 fnOS 1.2.x（Debian 12 底座，内核 6.18.18.c1151 / c1191 / c1278）。
 
+> **最新版本：v6.3.1（2026-12-09）** — `OES∕P-hwaccel.v6.3.1.fpk`，668,199,759 字节，
+> MD5 `de8ba99191038ef46cfa6e088281480a`。下载见
+> [Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest)。
+> 应用内「检查更新」用的就是这里的 release 列表，发版后自动可被检测到。
+
 ---
 
 ## 一、能力
@@ -18,8 +23,8 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 | **VPU 解码** | **11 种硬件可解格式全部有统一入口**：HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1 / MJPEG / MPEG-1 / MPEG-2 / MPEG-4 / H.264 MVC（`oes-vdec-all`）；前 8 种实机打通，后 3 种已补齐专用分帧与时序、源码级就绪 | 纯 Python ctypes 全格式解码器 `bin/oes-vdec.py` + 统一入口 `bin/oes-vdec-all`，内置各格式已验证参数；复用厂商 `amvdec_*` 模块 |
 | **VPU 编码** | H.264 1080p ≈48fps；HEVC 1080p 8bit（Wave420L 48.9fps、零错误） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
 | **NPU** | 相册人脸检测/识别，单次推理 5.7~5.9ms | galcore 6.4.6 在新 DT 上跑通（genpd 上电 + 解复位 + 64MB 连续池） |
-| **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
-| **界面** | 资源管理页新增 VPU 页签、GPU/VPU 对半环、桌面磁贴 | 前端注入（不修改原厂文件，整目录换名绕缓存） |
+| **GPU** | Mali-G52 频率/占用读数；**OpenCL 3.0 可用**（1080p tonemap 4.9ms、4K→1080p 缩放 3.3ms） | 读厂商 `mpgpu/*` sysfs；OpenCL 走同芯片 `libMali.so` 作 ICD （kbase，不依赖 DRM），**安装包自动部署**，见 §2.7 |
+| **界面** | 资源管理页新增 VPU 页签、GPU/VPU 对半环、桌面磁贴；桌面「打开」进入**硬件全通检测面板**（可导出脱敏 txt 报告） | 前端注入（不修改原厂文件，整目录换名绕缓存）+ 独立 panel 服务（unix socket，见 §2.9） |
 
 ⚠️ 不要只看这张表就判断"支持什么"——**完整的能力边界、未实现项与逐项对账在下一节**，
 所有判定都来自实际解包与编解码实测，不是规格书推测。
@@ -415,7 +420,7 @@ oes-gpu-ocl.sh bench
 
 ---
 
-### 2.8 编解码实测数据表（2026-12-09，OES / fnOS 6.3.0 / 6.18.18.c1278-trim）
+### 2.8 编解码实测数据表（2026-12-09，OES / fnOS 6.3.1 / 6.18.18.c1278-trim）
 
 所有数字均为实机测量，源为 `testsrc2` 合成（避免片源差异）。**这修正了此前若干凭记忆的判断。**
 
@@ -465,6 +470,25 @@ oes-gpu-ocl.sh bench
 > 4K 转码必须分段，不能一条命令走完。
 
 ---
+
+### 2.9 应用本体（fpk）的四个界面问题与修复（2026-12-09，v6.3.1）
+
+能力都通了之后，剩下的坑全在"应用壳"这一层。四个问题表现形式完全不同，真根因都不在业务代码里：
+
+| 现象 | 真根因 | 修复 |
+|---|---|---|
+| 桌面点「打开」→ **Bad Gateway** | 飞牛的应用入口走 **unix socket**（DB `app_service.gateway_socket`，nginx `location /app/` → `trim_http_cgi`），不是 `:9099` 端口。三个原因叠加：① panel 早于数据盘挂载启动，socket 建在根分区同名目录，`/vol1` 挂载后被遮蔽 ⇒ **孤儿 socket**（`ss -xlp` 的 inode ≠ `stat` 的 inode）；② `request_queue_size` 默认 **5**，nginx 并发一满就 `Connection refused`；③ 进程退出后没人拉起 | `ExecStartPre` 轮询 `mount \| grep -q " /vol1 "`（最长 180s）+ 启动前 `rm -f` 残留 socket；`request_queue_size = 128`；`Restart=always` |
+| 版本号显示 **6.2.16 / 6.3.0**（实际 6.3.1） | `local_version()` 优先读 `/var/apps/<app>/manifest`，而那是**历史版本的陈旧副本**；且安装脚本从不安装 `VERSION` 文件 | 新增 `/usr/local/oes-hwaccel/VERSION` 作为权威来源并置顶读取；安装回调补 `install -m 0644 "$T/VERSION" "$BASE/VERSION"` |
+| 「检查更新」报 **`Expecting value: line 1 column 1 (char 0)`** | 这是 **Python `json.loads('')` 的报错**，不是前端 JS：`curl` 拉 GitHub 失败返回空串，旧代码直接把异常原文塞给前端 | 空响应 / 非 JSON / 限流统一转中文提示（如「网络不通或超时（GitHub 无响应）」），并加 `User-Agent`；失败时仍正确显示本地版本号 |
+| 「下载报告 txt」永远拿到**历史旧文件** | `oes-hwcheck.py` 的 `--json` 分支只 `print`、**从不落盘**，而面板正是用 `--json` 调用；`/api/hwcheck/report` 又只会读那个从未更新的文件 | 检测脚本两种模式都落盘；下载接口改为优先返回本轮内存结果并回写文件 |
+
+**验证**：修复后实测下载到的报告为 `生成时间 2026-12-09 16:57:59 / 包版本 6.3.1 / 全通 25-1-0`，
+socket 返回 `HTTP/1.0 200 OK`，nginx 由 502 变 302，`current=6.3.1 need_update=False error=''`。
+
+> ★ **最容易踩的坑：`/usr/local/oes-hwaccel` 每次开机会被 fpk 载荷重新部署。**
+> 手工改运行时目录只在本次开机有效，重启/重装即回退。**任何脚本、服务、面板改动都必须进 fpk 再重装**，
+> 否则白改——本次就是改完运行时被重启覆盖，最后重打两次包才固化下来。
+
 
 ## 三、为什么需要这套东西
 
@@ -527,7 +551,7 @@ enc/       编码核心：V4L2 m2m 前端、守护进程、Wave420L(HEVC) 编码
 src/       各类修正 .so 源码：avfix / vdec_fix / cachecopy / lut3d / hdr / tm / swdec_fallback
 vpu/       VPU 模块加载脚本与系统服务
 npu/       NPU 人脸检测/识别（Python）
-panel/     状态面板服务 + 前端注入脚本 + 注入的 JS 片段
+panel/     状态面板服务（unix socket + 硬件全通检测 API）+ 前端注入脚本 + 注入的 JS 片段
 probes/    验证探针（VPU/NPU/GPU/编码能力）
 bin/       CLI 工具（oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify …
            oes-vdec.py 全格式解码器 + oes-vdec-all 统一入口
