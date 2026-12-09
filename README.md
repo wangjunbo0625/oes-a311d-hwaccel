@@ -21,6 +21,9 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 | **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
 | **界面** | 资源管理页新增 VPU 页签、GPU/VPU 对半环、桌面磁贴 | 前端注入（不修改原厂文件，整目录换名绕缓存） |
 
+> ⚠️ **能力边界请先看 [docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)**：逐项列出与 QWRT 满血原厂驱动的差距、
+> 与 A311D 官方 datasheet 17 项的对账，以及**明确未实现**的部分（AV1 / H.266 / AVS3 / RealVideo 等）。
+
 ## 二、为什么需要这套东西
 
 fnOS 自带的内核与驱动只保证"系统能跑"，硬件加速链路在新内核上有多处断裂。
@@ -132,6 +135,9 @@ ffprobe /tmp/t.hevc
 ```
 
 ## 六、已知限制
+
+完整的**未实现清单**（含芯片硬限制、驱动栈缺口、缺素材、未验证四类）见
+[docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)。本节只列运行期行为：
 
 - **HEVC 8bit 仅冷态稳定**：连续快速建拆会话会撞上守护进程的"让路租约"，表现为下一轮 0 字节 +
   `capture driver encode error`，等几十秒自动恢复。这是设计行为，不是故障。
