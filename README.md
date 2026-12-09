@@ -82,7 +82,7 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **AV1 解码** | ❌ 芯片硬限制 | 微码只有 sc2/t3/t5d/t7/tm2 版本，A311D 无 AV1 解码器（A311D2 才有） |
 | **H.266 / VVC 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **AVS3 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
-| **杜比视界 / HDR10+ / CUVA** | ⚠️ **DV 解码+RPU 元数据透传：双方模块同源、能力相同**（反编译证实，见 §2.6）；本机合成/显示两端都做不了 | 已具备与 QWRT 相同的内核 DV 通路（`vdec_set_dv_metawithel` / `aml_bind_dv_buffer` / `"DolbyVision":true`）；真 DV 输出受 eFuse+P010+headless 限制，另提供 `--dovi-bl` 基础层降级 |
+| **杜比视界 / HDR10+ / CUVA** | ⚠️ **DV 解码+RPU 元数据透传：双方模块同源、能力相同**（反编译证实，见 §2.6）；本机合成/显示两端都做不了 | 已具备与 QWRT 相同的内核 DV 通路（`vdec_set_dv_metawithel` / `aml_bind_dv_buffer` / `"DolbyVision":true`）；真 DV 输出受 eFuse+P010+HDMI 禁用限制，另提供 `--dovi-bl` 基础层降级 |
 | **HEVC 10bit 编码** | ❌ 驱动输出格式限制 | 驱动 OUTPUT 格式只到 8bit |
 | **H.264 多路编码** | ⚠️ 工程缺口 | QWRT 三路并发，我们单路 |
 | **原厂 Mali OpenCL / Vulkan** | ⚠️ 驱动栈缺口 | 我们只有 rusticl；GPU 硬件同级但软件栈性能差数倍 |
@@ -307,10 +307,16 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 | SoC eFuse DV 授权 | A311D/G12B 无（仅 S922X-J 带） | 同 |
 | `dovi.ko` 做 BL+EL 合成 | 无 | 无（同） |
 | P010 10bit CAP 出口 | G12B v4l ucode 只出 8bit | 同 |
-| HDMI TX + HDCP / DV 显示 | DTB 有 `hdmitx`，但无 dovi/vpp/display 节点 | headless，DT 无 hdmitx/dovi 节点 |
+| HDMI TX + HDCP / DV 显示 | 无 —— DTB 里 `hdmi-tx@0` 是 `status=disabled`，无 vpp/display/dovi 节点 | **完全相同** —— 同一块 A311D 板，DTB 也有 `hdmi-tx@0` 且同为 `disabled` |
 
-**真正的实现办法**：内核解出 DV 基础层 + RPU 元数据后，经 HDMI **透传给支持 DV 的外接电视**由电视合成
-——这是 QWRT 的实际玩法；飞牛设备 headless 连 hdmitx 都没有，此路不通。所以在飞牛上落地的办法是：
+**关键澄清（2026-12-09 二次实测更正）**：QWRT 与飞牛是**同一块 G12B/A311D 板卡的两个固件**，
+设备树里都有 `/soc/bus@ff600000/hdmi-tx@0` 节点，但**两边都是 `status=disabled`**，
+且两边都没有 vpp/display/dovi/hdcp 节点、没有任何用户态播放器。
+所以 **QWRT 也没有 HDMI 视频输出**，它同样是 headless 盒子——之前说"QWRT 经 HDMI 透传给 DV 电视、
+飞牛连 hdmitx 都没有"是错的，两边在这一项上**没有差距**。
+
+真 DV 显示两端都做不到，根因是芯片/板卡级（eFuse 无 DV 授权 + P010 只出 8bit + hdmi-tx 禁用），
+不是各自的驱动差异。所以在飞牛（以及 QWRT）上真正能落地的办法是：
 
 **四、能落地的办法 —— 基础层降级**（已实现）
 
