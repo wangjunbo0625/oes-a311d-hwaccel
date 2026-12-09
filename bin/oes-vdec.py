@@ -343,6 +343,140 @@ def dovi_summary(data):
     return {"rpu": c.get(HEVC_NAL_RPU, 0), "el": c.get(HEVC_NAL_EL, 0),
             "base": sum(v for k, v in c.items() if k not in (HEVC_NAL_RPU, HEVC_NAL_EL))}
 
+# ---------------------------------------------------------------- 本地 V4L2 M2M 模拟层
+# 目的：不动设备也能把 decode() 的完整 ioctl 状态机跑一遍，验证三格式的
+# S_FMT / REQBUFS / 喂流 / SOURCE_CHANGE / G_FMT / CAP STREAMON / DQBUF 契约。
+# 模拟层只模拟驱动的状态转换，不做像素解码；帧数据由构造 ES 提供。
+class V4L2Sim:
+    def __init__(self, fmt, nframes, fake_gfmt_zero=False):
+        self.fmt, self.nframes, self.fake_gfmt_zero = fmt, nframes, fake_gfmt_zero
+        self.sfmt_out = self.sfmt_cap = self.gfmt = 0
+        self.reqbufs = []
+        self.qbuf_out = self.qbuf_cap = 0
+        self.dqbuf = self.dqevent = self.streamon_out = self.streamon_cap = 0
+        self.cap_sizeimage = 0
+        self.out_fed = []
+        self.cap_ready = 0
+        self.mmaps = []
+        self.planes = {}
+        self.last_sfmt_cap = None
+
+    def _obj(self, argptr):
+        return argptr._obj if hasattr(argptr, "_obj") else argptr
+
+    def ioctl(self, fd, req, argptr):
+        a = self._obj(argptr)
+        nr = req & 0xff
+        if nr == 5:                                   # S_FMT
+            f = a
+            mp = f.fmt.pix_mp
+            if f.type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.sfmt_out += 1
+                self.out_fourcc = fcstr(mp.pixelformat)
+            else:
+                self.sfmt_cap += 1
+                self.cap_sizeimage = mp.plane_fmt[0].sizeimage
+                self.last_sfmt_cap = (mp.width, mp.height)
+            return 0
+        if nr == 4:                                   # G_FMT
+            self.gfmt += 1
+            mp = a.fmt.pix_mp
+            mp.width, mp.height = 1280, 720
+            mp.pixelformat = fourcc('N','M','1','2')
+            mp.num_planes = 2
+            # 模拟 MJPEG 驱动的坑：首次回报 sizeimage=0，触发调用方回写分支
+            mp.plane_fmt[0].sizeimage = 0 if self.fake_gfmt_zero else cap_sizeimage(1280, 720)
+            return 0
+        if nr == 8:                                   # REQBUFS
+            a.count = 8
+            self.reqbufs.append((a.type, a.count))
+            return 0
+        if nr == 9:                                   # QUERYBUF
+            b = a
+            idx = b.index
+            if b.length:
+                arr = (V4L2Plane * b.length)()
+                for i in range(b.length):
+                    arr[i].length = 4 * 1024 * 1024
+                    arr[i].m.offset = (0x100000 * idx) + (i * 0x10000)
+                b.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
+                self.planes[(b.type, idx)] = arr
+            else:
+                b.bytesused = 4 * 1024 * 1024
+                b.m.offset = 0x100000 * idx
+            return 0
+        if nr == 15:                                  # QBUF
+            if a.type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.qbuf_out += 1
+                if a.m.planes:
+                    self.out_fed.append(a.m.planes[0].bytesused)
+            else:
+                self.qbuf_cap += 1
+                self.cap_ready += 1
+            return 0
+        if nr == 17:                                  # DQBUF
+            if self.cap_ready <= 0:
+                raise OSError(errno.EAGAIN, "模拟层：CAP 无就绪帧")
+            self.cap_ready -= 1
+            self.dqbuf += 1
+            a.index = self.dqbuf % 8
+            if a.length:
+                arr = (V4L2Plane * a.length)()
+                arr[0].bytesused = 1280 * 720 * 3 // 2
+                a.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
+                self.planes[("dq", self.dqbuf)] = arr
+            else:
+                a.bytesused = 1280 * 720 * 3 // 2
+            return 0
+        if nr == 18:                                  # STREAMON（参数是 c_uint32，需取 .value）
+            t = a.value if hasattr(a, "value") else a
+            if t == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+                self.streamon_out += 1
+            else:
+                self.streamon_cap += 1
+            return 0
+        if nr == 19:                                  # STREAMOFF
+            return 0
+        if nr == 90:                                  # SUBSCRIBE_EVENT
+            return 0
+        if nr == 89:                                  # DQEVENT
+            self.dqevent += 1
+            return 0
+        if nr == 27:                                  # S_PARM
+            return 0
+        raise OSError(errno.ENOTTY, "模拟层不支持 ioctl nr=%d" % nr)
+
+    def mmap(self, addr, length, prot, flags, fd, off):
+        buf = ct.create_string_buffer(length)
+        self.mmaps.append(buf)
+        return ct.addressof(buf)
+
+    def munmap(self, addr, length):
+        return 0
+
+def run_v4l2_sim(fmt, es, fake_gfmt_zero=False):
+    """用构造 ES 跑完整 decode()，返回 ioctl 统计；全程本机内存，不碰设备。"""
+    global _libc
+    sim = V4L2Sim(fmt, len(frame_split(fmt, es)), fake_gfmt_zero)
+    # 注入桩代替 libc：模拟层不需要真 libm，Windows 本机也没有 libc.so.6。
+    # 桩必须可调用，因为生产代码里统一写 _libc()（libc() 函数返回缓存的 CDLL）。
+    class StubLib:
+        def __call__(self): return self
+    stub = StubLib()
+    stub.ioctl, stub.mmap, stub.munmap = sim.ioctl, sim.mmap, sim.munmap
+    sel = __import__("select")
+    old = (_libc, os.open, os.close, sel.select)
+    try:
+        _libc = stub
+        os.open = lambda path, flags: 99
+        os.close = lambda fd: None
+        sel.select = lambda r, w, x, t: ([99], [], []) if sim.cap_ready else ([], [], [])
+        dec = V4L2Decoder(dev="/dev/video99", fmt=fmt, width=1280, height=720, verbose=False)
+        out = list(dec.decode(es, max_frames=len(frame_split(fmt, es))))
+        return {"frames": len(out), "sim": sim, "fed_bytes": sim.out_fed}
+    finally:
+        _libc, os.open, os.close, sel.select = old
+
 # ---------------------------------------------------------------- 解码器
 class V4L2Decoder:
     def __init__(self, dev="/dev/video26", fmt="hevc", width=1280, height=720,
@@ -354,6 +488,7 @@ class V4L2Decoder:
         self.fd = -1
         self.obuf = []
         self.cbuf = []
+        self._qbuf_planes = []   # QBUF 的 planes 数组保活（ctypes 指针不能指向临时对象）
 
     def log(self, *a):
         if self.verbose:
@@ -428,9 +563,12 @@ class V4L2Decoder:
         b = V4L2Buffer()
         b.type, b.memory, b.index, b.length = ftype, V4L2_MEMORY_MMAP, index, planes
         if planes:
-            pl = b.m.planes
-            pl[0].bytesused = bytesused or 0
-            pl[0].length = self.cbuf[index][1] if ftype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE else self.obuf[index][1]
+            # ★ 多平面 QBUF 必须自带 planes 数组；直接写 b.m.planes[0] 是 NULL 指针（模拟层实测崩）。
+            arr = (V4L2Plane * planes)()
+            arr[0].bytesused = bytesused or 0
+            arr[0].length = self.cbuf[index][1] if ftype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE else self.obuf[index][1]
+            b.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
+            self._qbuf_planes.append(arr)
         self.xioctl(IO_QBUF, b)
 
     def _dqbuf(self, ftype, planes):
@@ -669,7 +807,33 @@ def selftest():
           "RPU(62)/EL(63) 起始字节已从流中移除")
     check(len(strip_dovi_rpu(dv, drop_el=False)) == 5, "保留 EL 时剩 5 个 NAL")
 
-    print("== 8. 硬限制拒绝 ==")
+    print("== 8. 三格式 V4L2 M2M 全链路模拟（不动设备）==")
+    cases = [("mjpeg", j1 + j2 + j3), ("avs1", avs), ("mvc", mvc)]
+    for fmt, es in cases:
+        r = run_v4l2_sim(fmt, es)
+        s = r["sim"]
+        check(r["frames"] > 0, "%-6s 端到端出帧 %d 帧" % (fmt, r["frames"]))
+        check(s.sfmt_out == 1 and s.sfmt_cap >= 1,
+              "%-6s S_FMT(OUT=%d,CAP=%d)" % (fmt, s.sfmt_out, s.sfmt_cap))
+        check(len(s.reqbufs) == 2 and s.reqbufs[0][1] == 8 and s.reqbufs[1][1] == 8,
+              "%-6s REQBUFS OUT/CAP 各 8" % fmt)
+        check(s.qbuf_out > 0 and s.qbuf_cap > 0 and s.dqbuf > 0,
+              "%-6s QBUF OUT=%d CAP=%d DQBUF=%d" % (fmt, s.qbuf_out, s.qbuf_cap, s.dqbuf))
+        check(s.streamon_out == 1 and s.streamon_cap == 1,
+              "%-6s STREAMON OUT/CAP 各一次" % fmt)
+        check(s.cap_sizeimage > 0, "%-6s CAP sizeimage=%d（非 0）" % (fmt, s.cap_sizeimage))
+        expect_ev = 0 if fmt == "mjpeg" else 1
+        check(s.dqevent == expect_ev,
+              "%-6s DQEVENT=%d（期望 %d，帧内格式不阻塞等）" % (fmt, s.dqevent, expect_ev))
+    # MJPEG 专项：驱动首次回报 sizeimage=0 时，调用方必须主动 S_FMT 回写
+    r0 = run_v4l2_sim("mjpeg", j1 + j2, fake_gfmt_zero=True)
+    s0 = r0["sim"]
+    check(s0.sfmt_cap >= 2 and s0.cap_sizeimage == cap_sizeimage(1280, 720),
+          "MJPEG G_FMT 回报 0 后回写 sizeimage=%d（S_FMT CAP 共 %d 次）" %
+          (s0.cap_sizeimage, s0.sfmt_cap))
+    check(r0["frames"] > 0, "MJPEG sizeimage=0 回写后仍出帧 %d" % r0["frames"])
+
+    print("== 9. 硬限制拒绝 ==")
     for k in UNSUPPORTED:
         check(k not in FORMATS, "%s 不在可解格式表" % k)
 

@@ -166,9 +166,19 @@ QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`�
 自测过程中发现并修正了一个真实问题：6.18 内核的 `v4l2_buffer` 是 96 字节（老内核 88），
 QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值会失败 —— 现已按 ABI 动态计算。
 
-> 边界更新：上一版留下的三项（MJPEG 时序、AVS1/MVC 素材）**已在源码层补齐并通过本地构造 ES 自测**。
+**本地全链路跑通**：仓库内置 `V4L2Sim` 模拟层（本机内存实现 `ioctl`/`mmap`/`munmap`/`select`），
+用构造 ES 把三个格式各自的 `decode()` 完整状态机跑了一遍——
+`S_FMT(OUT)` → `REQBUFS(OUT)` → 喂流 → `STREAMON(OUT)` → `SOURCE_CHANGE`/`G_FMT(CAP)` →
+`REQBUFS(CAP)` → `STREAMON(CAP)` → `DQBUF`，每路出 3 帧。
+全量 `--selftest` 共 **86 项断言全通过**，逐格式核对 `S_FMT` 次数、REQBUFS 数量、QBUF/DQBUF 次数、
+STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`、
+以及 `G_FMT` 回报 `sizeimage=0` 时主动回写。
+该模拟还抓出并修复了一个真实缺陷：`_qbuf()` 过去直接写 `b.m.planes[0]`，而多平面 QBUF 必须先
+自行分配 `V4L2Plane` 数组并赋指针，否则是 NULL 指针访问——**真机上同样会崩**，现已修正。
+
+> 边界更新：上一版留下的三项（MJPEG 时序、AVS1/MVC 素材）**已在源码层补齐，并通过本地全链路模拟跑通**。
 > 仍未做的是目标机实帧出流 —— 这需要设备端加载对应 `amvdec_*` 模块并实跑一次（用户要求不动设备，故未执行）。
-> 换句话说：**代码就绪，缺的只是设备端一次验收**，不再是"不知怎么实现"。
+> 换句话说：**代码与 V4L2 契约已验证，缺的只是设备端一次像素级验收**，不再是"不知怎么实现"。
 
 ### 2.2 口径 B：与 A311D 官方 datasheet 标称 17 项对账
 
@@ -263,6 +273,19 @@ QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值�
 | **全镜像** | **没有 `dovi.ko`** | QWRT 也没有 DV 合成驱动 |
 
 所以"QWRT 有杜比"是误解：它只有**解析钩子**，没有完整的 DV 播放栈。
+
+**反编译复核（不是只看字符串）**：用 `pyelftools` + `capstone` 离线反汇编 QWRT 的 ARM64 模块——
+
+- `amvdec_h265.ko` 的 `__param` 段里定位到 `parser_dolby_vision_enable`（偏移 `0xa80`），
+  `kernel_param.ops = param_ops_uint`，是个**默认关闭的 uint 开关**；模块符号表被 strip，
+  没有任何带 `dv`/`dolby` 的函数符号。
+- `amvdec_ports.ko` 反汇编出 `aml_bind_dv_buffer`（`0xcac0`，80 字节）：从环形数组取一对 DV 缓冲
+  绑定到两个输出指针，索引对 32 取模。**这是元数据缓冲绑定，不是 BL/EL 图像合成**。
+- 全 `.text` 扫 `bl` 调用点：`aml_bind_dv_buffer` / `vdec_set_dv_metawithel` **零调用者**；
+  QWRT 的 `/etc`、`/www` 配置里 `parser_dolby_vision_enable` / `force_dv_mode` / `dv_duallayer`
+  **零命中**，没有任何脚本把它们打开。
+- 结论：QWRT 的 DV 代码是 Amlogic BSP 预留的**未启用接口**。它既没有合成驱动，也没有启用，
+      更没有用户态播放器（QWRT 无 ffmpeg / gst-launch / kodi / mpv）。
 
 **真 DV 为什么做不到**（四个必要条件，本设备全缺）：
 
