@@ -21,8 +21,42 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 | **GPU** | Mali-G52 频率/占用读数 | 读厂商 `mpgpu/*` sysfs，不依赖 DRM |
 | **界面** | 资源管理页新增 VPU 页签、GPU/VPU 对半环、桌面磁贴 | 前端注入（不修改原厂文件，整目录换名绕缓存） |
 
-> ⚠️ **能力边界请先看 [docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)**：逐项列出与 QWRT 满血原厂驱动的差距、
-> 与 A311D 官方 datasheet 17 项的对账，以及**明确未实现**的部分（AV1 / H.266 / AVS3 / RealVideo 等）。
+### 能力边界：明确做不到的部分
+
+⚠️ 以下判定全部来自实际解包与编解码实测，**不是猜测**。逐项对账（与 QWRT 满血原厂驱动的差距、
+A311D datasheet 17 项）见 [docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)。
+
+**① 芯片 / 厂商层面，无解**
+
+| 能力 | 为什么做不到 |
+|---|---|
+| AV1 解码 | 微码没有 g12a（A311D）版本——A311D2 才有这个硬件解码器 |
+| H.266 / VVC 解码 | 微码条目根本不存在 |
+| AVS3 解码 | 微码条目根本不存在 |
+| RealVideo 8/9/10 | datasheet 标称，但厂商没在 fnOS 这个 build 发布 `amvdec_rv` 驱动 |
+| HEVC 10bit 编码 | 驱动 OUTPUT 格式只到 8bit |
+
+**② 原厂驱动有、我们缺（可移植的工程差距）**
+
+| 能力 | 差距 |
+|---|---|
+| 杜比视界双层 / HDR10+ / CUVA | QWRT 有 `dv_duallayer` / `hdr10p` / `hdr cuva`，我们无，只能直通播放 |
+| 原厂 Mali OpenCL / Vulkan | 我们只有 panfrost + rusticl，GPU 硬件同级但软件栈慢数倍 |
+| H.264 多路编码 | QWRT 的 `amvenc_multi` 三路并发，我们自研单路 |
+| JPEG 编码 | `jpegenc.ko` 是内核内部模块，无字符设备、无用户态 ioctl 入口 |
+
+**③ 链路已通但未落地 / 未实测**
+
+| 能力 | 卡在哪 |
+|---|---|
+| VP9 硬解 | 解码器初始化成功，但把 1280×720 报成 1920×1088 导致缓冲分配失败 |
+| MJPEG 解码 | fourcc 已接受，`STREAMON(CAP)` 仍 -EINVAL，时序未调 |
+| AVS2 / AVS+ / MVC / VC1 / MPEG 系列 | 解码本体或 fourcc 已通，缺测试素材，未逐一实测 |
+| 4K50 Main10 实时转码 | 软解上限约 16fps，低于源帧率，只能直通或离线转 1080p 8bit |
+
+> 一句话：**真正被硬件卡死的只有 4 项**（AV1 / H.266 / AVS3 / RealVideo），其余当年判"做不到"的都是驱动栈、
+> 微码版本、时序或用户态入口的工程问题，而且大部分后来都补上了（HEVC 10bit 硬解、AVS2 硬解、HEVC 硬编）。
+> 与 QWRT 的关系：**模块层面无差距**（`.ko` 全都有），差在"是否加载 + 微码是否可执行"；应用层我们完胜（QWRT 无任何媒体用户态）。
 
 ## 二、为什么需要这套东西
 
@@ -136,8 +170,7 @@ ffprobe /tmp/t.hevc
 
 ## 六、已知限制
 
-完整的**未实现清单**（含芯片硬限制、驱动栈缺口、缺素材、未验证四类）见
-[docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)。本节只列运行期行为：
+完整对账见 [docs/CAPABILITY-GAP.md](docs/CAPABILITY-GAP.md)。本节只列运行期行为（非能力缺失）：
 
 - **HEVC 8bit 仅冷态稳定**：连续快速建拆会话会撞上守护进程的"让路租约"，表现为下一轮 0 字节 +
   `capture driver encode error`，等几十秒自动恢复。这是设计行为，不是故障。
