@@ -240,7 +240,7 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 **最终对账（2026-12-10，17 项全表）**：
 
-> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 曾因三处 ABI 错误无法在真机跑：`libc()` 工厂误用（已修 `b30ff91`）、**V4L2 命令号/结构体错位**（本版修复）——本机 strace 对比 C 工具实测出 Amlogic 6.18 内核的 `v4l2_format` 为 **208 字节**（`S_FMT=0xC0D05605`，非标准 204）、`S/G_PARM` 为 nr=22/21（非 27）、`OUTPUT/CAPTURE_MPLANE` 为 10/9。修复后 `S_FMT` 真机返回 `ret=0`，**ENOTTY 已消除**；端到端解码仍卡在 `REQBUFS` `-EINVAL`（驱动状态对齐待续），故 Python 脚本**目前仍不可作为实机解码结果引用**，上表数字一律以 C 工具为准。
+> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 经 strace 逐字节对齐 C 工具，已修复整条 ABI：`libc()` 工厂误用；`v4l2_format` 的 union 在 aarch64 因含指针成员按 8 字节对齐，`fmt` 必须从 offset 8 开始（`V4L2Format` 需显式补 4 字节 pad、`pix_mp`=200，总 208，`S_FMT=0xC0D05605`）；`V4L2Buffer` 按内核头重排为 88 字节（`QUERYBUF=0xC0585609`）；`S/G_PARM` nr=22/21；`OUTPUT/CAPTURE_MPLANE`=10/9；STREAMON 等简单类型必须传指针（byref）；QUERYBUF 必须自带 planes 数组。真机 strace 已证明 **S_FMT / REQBUFS / QUERYBUF / mmap / STREAMON / QBUF 全部 `ret=0`**，`REQBUFS -EINVAL` 已消除，驱动回报 coded 尺寸与 C 工具一致（2048×1088）。当前遗留：CAP 侧 DQBUF 阶段出现驱动级 SIGSEGV（进程崩、系统无碍），端到端出帧仍以 C 工具为准。自测 110 项全过。
 
 - **✅ 绿色 14 项**：实机绿 9 项（HEVC 4K50 78fps / **AVS2 4K 39~45fps** / H.264 4K / MPEG-4 / VC-1 / MPEG-1 / MPEG-2 / H.265 硬编 / H.264 硬编）＋ 源码就绪绿 5 项（VP9 / MVC / AVS+ / MJPEG / 独立 JPEG 由 MJPEG 覆盖）——后者经 101 项本地自测（含构造 ES 端到端出帧），**未上机**，标注为源码级。
 - **⚠️ 0 项**：原缺素材的 AVS2 4K 已用公开 4K AVS2 样本实测补上（39~45fps，未达 60fps 但硬解通路打通）。
