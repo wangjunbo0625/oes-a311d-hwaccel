@@ -240,7 +240,7 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 **最终对账（2026-12-10，17 项全表）**：
 
-> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 目前**仅通过本地模拟自测**，实机 `S_FMT` 在本驱动上返回 `ENOTTY`（ioctl 结构体/命令号尚待对齐），不可当作实机结果引用；其 `libc()` 工厂误用已修复（commit `b30ff91`）。
+> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 曾因三处 ABI 错误无法在真机跑：`libc()` 工厂误用（已修 `b30ff91`）、**V4L2 命令号/结构体错位**（本版修复）——本机 strace 对比 C 工具实测出 Amlogic 6.18 内核的 `v4l2_format` 为 **208 字节**（`S_FMT=0xC0D05605`，非标准 204）、`S/G_PARM` 为 nr=22/21（非 27）、`OUTPUT/CAPTURE_MPLANE` 为 10/9。修复后 `S_FMT` 真机返回 `ret=0`，**ENOTTY 已消除**；端到端解码仍卡在 `REQBUFS` `-EINVAL`（驱动状态对齐待续），故 Python 脚本**目前仍不可作为实机解码结果引用**，上表数字一律以 C 工具为准。
 
 - **✅ 绿色 14 项**：实机绿 9 项（HEVC 4K50 78fps / **AVS2 4K 39~45fps** / H.264 4K / MPEG-4 / VC-1 / MPEG-1 / MPEG-2 / H.265 硬编 / H.264 硬编）＋ 源码就绪绿 5 项（VP9 / MVC / AVS+ / MJPEG / 独立 JPEG 由 MJPEG 覆盖）——后者经 101 项本地自测（含构造 ES 端到端出帧），**未上机**，标注为源码级。
 - **⚠️ 0 项**：原缺素材的 AVS2 4K 已用公开 4K AVS2 样本实测补上（39~45fps，未达 60fps 但硬解通路打通）。
