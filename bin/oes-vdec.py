@@ -71,7 +71,7 @@ FORMATS = {
                   splitter="vp9", header="vp9", priming=2, src_change=False,
                   note="超级帧先拆再喂；帧头解出真实宽高后先 S_FMT(OUT)，驱动回报 coded 尺寸（如 1920x1088）时按回报值重建 CAP 缓冲，避免 -EINVAL"),
     "vc1":   dict(fourcc=fourcc('V','C','1','G'), module="amvdec_vc1_v4l",   micro="g12a_vc1.bin",         hw=True,  ready=True,  note="VC1G；本 BSP 上该 v4l 驱动有已知 Oops，默认不加载"),
-    "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  note="需 QWRT 版 avs2_mmu + double_write_mode=1"),
+    "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  src_change=False, note="需 QWRT 版 avs2_mmu + double_write_mode=1；序列头在首 I 帧，不等 SOURCE_CHANGE"),
     # avs1/mjpeg/mvc 原标 ready=False；本轮补齐专用分帧、头解析与时序，改为源码级就绪。
     "avs1":  dict(fourcc=fourcc('A','V','S','0'), module="amvdec_mavs_v4l",  micro="g12a_avs_multi.bin",   hw=True,  ready=True,
                   splitter="annexb", scid=0xb0, priming=2,
@@ -114,7 +114,7 @@ class V4L2PixFormatMplane(ct.Structure):
                 ("num_planes", ct.c_uint8), ("flags", ct.c_uint8),
                 ("ycbcr_enc", ct.c_uint8), ("quantization", ct.c_uint8),
                 ("xfer_func", ct.c_uint8), ("reserved", ct.c_uint8 * 7),
-                ("_amlogic_pad", ct.c_uint8 * 12)]  # 内核实际 208（strace 0xc0d05605）
+                ("_amlogic_pad", ct.c_uint8 * 8)]  # M=200；配合 V4L2Format 的 4 字节对齐 pad，F=208
 
 class V4L2PixFormat(ct.Structure):
     _fields_ = [("width", ct.c_uint32), ("height", ct.c_uint32),
@@ -129,7 +129,12 @@ class V4L2FormatUnion(ct.Union):
                 ("raw_data", ct.c_uint8 * 200)]
 
 class V4L2Format(ct.Structure):
-    _fields_ = [("type", ct.c_uint32), ("fmt", V4L2FormatUnion)]
+    # 内核 v4l2_format 的 union 含指针成员（v4l2_window.clips），在 aarch64 上
+    # 8 字节对齐 ⇒ fmt 从 offset 8 开始（type@0 + 4 字节 pad）。C 工具用系统头
+    # 编译天然如此；纯 ctypes 定义必须显式补 pad，否则字段整体前移 4 字节，
+    # S_FMT 表面 ret=0 但驱动读到错位的参数，REQBUFS 随后 -EINVAL。
+    _fields_ = [("type", ct.c_uint32), ("_align_pad", ct.c_uint32),
+                ("fmt", V4L2FormatUnion)]
 
 class V4L2RequestBuffers(ct.Structure):
     _fields_ = [("count", ct.c_uint32), ("type", ct.c_uint32),
@@ -158,14 +163,16 @@ class V4L2Buffer(ct.Structure):
     class _M(ct.Union):
         _fields_ = [("offset", ct.c_uint32), ("userptr", ct.c_uint64),
                     ("planes", ct.POINTER(V4L2Plane)), ("fd", ct.c_int32)]
+    # 严格按 linux/videodev2.h 的 struct v4l2_buffer 顺序（aarch64，sizeof=88）。
+    # 旧定义把 memory 放在 offset 8（内核在 56），且尾部多 8 字节 ⇒
+    # IO_QUERYBUF=0xC0605609(size=96) ≠ 内核 0xC0585609(size=88)，真机 ENOTTY。
     _fields_ = [("index", ct.c_uint32), ("type", ct.c_uint32),
-                ("memory", ct.c_uint32), ("bytesused", ct.c_uint32),
-                ("flags", ct.c_uint32), ("field", ct.c_uint32),
+                ("bytesused", ct.c_uint32), ("flags", ct.c_uint32),
+                ("field", ct.c_uint32),
                 ("timestamp", V4L2Timeval), ("timecode", V4L2Timecode),
-                ("sequence", ct.c_uint32), ("m", _M),
-                ("length", ct.c_uint32), ("time_type", ct.c_uint32),
-                ("flags2", ct.c_uint16), ("reserved2", ct.c_uint16),
-                ("reserved", ct.c_uint32 * 2)]
+                ("sequence", ct.c_uint32), ("memory", ct.c_uint32),
+                ("m", _M), ("length", ct.c_uint32),
+                ("reserved2", ct.c_uint32), ("request_fd", ct.c_int32)]
 
 class V4L2EventSubscription(ct.Structure):
     _fields_ = [("type", ct.c_uint32), ("flags", ct.c_uint32),
@@ -189,6 +196,9 @@ class V4L2FmtDesc(ct.Structure):
 _V = ord('V')
 IO_S_FMT  = IOWR(_V, 5, ct.sizeof(V4L2Format))
 IO_G_FMT  = IOWR(_V, 4, ct.sizeof(V4L2Format))
+# VIDIOC_G_SELECTION = _IOWR('V', 94, struct v4l2_selection)；C 工具在 CAP REQBUFS 前调用它
+# 取 compose 可见区域，驱动内部状态依赖这次读取（缺它 REQBUFS 后 mmap 段错误）。
+IO_G_SELECTION = IOWR(_V, 94, 40)
 IO_REQBUF = IOWR(_V, 8, ct.sizeof(V4L2RequestBuffers))
 IO_QUERYBUF = IOWR(_V, 9, ct.sizeof(V4L2Buffer))   # 6.18 的 v4l2_buffer=96(B)，老内核是 88 → 必须动态算
 IO_QBUF   = IOWR(_V, 15, ct.sizeof(V4L2Buffer))
@@ -611,7 +621,11 @@ class V4L2Decoder:
             print(*a)
 
     def xioctl(self, req, arg):
-        r = libc().ioctl(self.fd, req, ct.byref(arg) if hasattr(arg, "_fields_") else arg)
+        # ioctl 第三参数永远是「指向 arg 的指针」：Structure 和 ctypes 简单类型（如
+        # STREAMON 的 c_uint32 buf_type）都必须传地址。旧代码只对 Structure 取 byref，
+        # 简单类型传了值本身 ⇒ 内核读 (void*)0xa ⇒ STREAMON -EFAULT。
+        _ptr = ct.byref(arg) if isinstance(arg, (ct.Structure, ct.Union, ct._SimpleCData)) else arg
+        r = libc().ioctl(self.fd, req, _ptr)
         if r < 0:
             e = ct.get_errno()
             raise OSError(e, "%s ioctl 0x%08x" % (os.strerror(e), req))
@@ -665,6 +679,12 @@ class V4L2Decoder:
         for i in range(n):
             b = V4L2Buffer()
             b.type, b.memory, b.index, b.length = ftype, V4L2_MEMORY_MMAP, i, planes
+            # ★ QUERYBUF 必须自带 planes 数组（C 工具：struct v4l2_plane pl[1]; b.m.planes=pl）。
+            #   不分配则 b.m.planes=NULL，内核写回平面信息时 -EFAULT。
+            if planes:
+                arr = (V4L2Plane * planes)()
+                b.m.planes = arr
+                self._qbuf_planes.append(arr)
             self.xioctl(IO_QUERYBUF, b)
             pl = b.m.planes
             length = pl[0].length if planes else b.bytesused
@@ -726,9 +746,11 @@ class V4L2Decoder:
             self._set_parm()
             # ★ MJPEG 的 CAP STREAMON -EINVAL 根因：sizeimage=0 驱动无法分配 CAP 缓冲。
             #   显式给 WxHx3/2（32 对齐），对所有格式都安全。
+            # C 工具（oes_avs2_dec）实测：AVS2 的 CAP 请求 sizeimage=0，由驱动按 coded 尺寸填充；
+            # 其他格式（MJPEG/AVS1/MVC）仍需显式 WxHx3/2，否则 CAP STREAMON -EINVAL。
+            _cap_sz = 0 if self.fmt == "avs2" else cap_sizeimage(self.width, self.height)
             cf = self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
-                               self.width, self.height, self.cap_planes,
-                               cap_sizeimage(self.width, self.height))
+                               self.width, self.height, self.cap_planes, _cap_sz)
             # 驱动会把 coded 尺寸改为对齐值（如 3840x2160 → 2048x1088）；
             # 后续 G_FMT/REQBUFS 必须沿用驱动回报的尺寸，否则 -EINVAL。
             _cmp = cf.fmt.pix_mp
@@ -738,6 +760,9 @@ class V4L2Decoder:
             nout, self.obuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 8, self.out_planes)
             self.log("[in] %s %d 帧，OUTPUT buf=%d，priming=%d" % (
                 self.fmt, len(frames_in), nout, priming))
+            # C 工具（oes_avs2_dec）实测顺序：REQBUFS → STREAMON(OUT) → 喂 priming 帧。
+            # Amlogic 驱动在 STREAMON 前 QBUF 会返回 -EFAULT（队列未激活）。
+            self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
             # 先喂 priming 帧触发头解析（SPS / AVS 序列头 / JPEG SOF）
             fed = 0
             for i in range(min(priming, len(frames_in), nout)):
@@ -747,13 +772,18 @@ class V4L2Decoder:
                 self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, i, self.out_planes,
                            min(len(data), length))
                 fed += 1
-            self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
             # SOURCE_CHANGE：帧内格式（MJPEG）不发此事件，阻塞等会卡死 ⇒ 只对该类格式跳过。
             if wait_src:
                 ev = V4L2Event()
                 try:
-                    self.xioctl(IO_DQEVENT, ev)
-                    self.log("[src] SOURCE_CHANGE type=%d" % ev.type)
+                    # DQEVENT 阻塞等事件；先用 select 限时 2 秒，避免驱动不发事件时永久 hang。
+                    import select as _sel
+                    _r, _, _ = _sel.select([self.fd], [], [], 2.0)
+                    if not _r:
+                        self.log("[src] 2 秒内无 SOURCE_CHANGE，继续 G_FMT")
+                    else:
+                        self.xioctl(IO_DQEVENT, ev)
+                        self.log("[src] SOURCE_CHANGE type=%d" % ev.type)
                 except OSError:
                     pass
             else:
@@ -769,13 +799,24 @@ class V4L2Decoder:
                 # 两种情况都必须按驱动回报值重建 CAP，否则 REQBUFS/STREAMON 会 -EINVAL：
                 #  ① sizeimage=0（MJPEG 典型）；② 回报的是 coded 尺寸（VP9 常见 1920x1088）。
                 mismatch = (mp.width, mp.height) != (self.width, self.height)
-                if (mp.plane_fmt[0].sizeimage == 0 or mismatch) and mp.width and mp.height:
+                # C 工具实测：AVS2 的 G_FMT 回报 coded 尺寸（2048x1088）应直接沿用，
+                # 不能按请求尺寸重建 CAP（重建会让 sizeimage/平面布局与驱动状态不符 ⇒ SIGSEGV）。
+                rebuild = self.fmt != "avs2"
+                if rebuild and (mp.plane_fmt[0].sizeimage == 0 or mismatch) and mp.width and mp.height:
                     self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
                                   mp.width, mp.height, self.cap_planes,
                                   cap_sizeimage(mp.width, mp.height))
                     self.log("[cap] %s ⇒ 按回报 %dx%d 重建 CAP（sizeimage=%d）" % (
                         "sizeimage=0" if mp.plane_fmt[0].sizeimage == 0 else "coded 尺寸与请求不符",
                         mp.width, mp.height, cap_sizeimage(mp.width, mp.height)))
+            except OSError:
+                pass
+            sel = ct.create_string_buffer(40)
+            struct.pack_into("<II", sel, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 8)  # target=COMPOSE(8)
+            try:
+                self.xioctl(IO_G_SELECTION, sel)
+                _sl, _st, _sw, _sh = struct.unpack_from("<iiii", sel, 24)
+                self.log("[sel] compose %d,%d %dx%d" % (_sl, _st, _sw, _sh))
             except OSError:
                 pass
             ncap, self.cbuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 8, self.cap_planes)
@@ -789,7 +830,17 @@ class V4L2Decoder:
                     break
                 r, _, _ = select.select([self.fd], [], [], 2.0)
                 if not r:
-                    self.log("[timeout] fed=%d got=%d" % (fed, got))
+                    # 无 CAP 数据：可能是解码器还没拿到足够输入帧（AVS2 有 3 帧延迟）。
+                    # 继续补喂下一帧，而不是直接 break —— C 工具喂 9 帧才出首帧。
+                    if fed < len(frames_in):
+                        di = fed % nout
+                        data = frames_in[fed]
+                        ct.memmove(self.obuf[di][0], data, min(len(data), self.obuf[di][1]))
+                        self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, di, self.out_planes,
+                                   min(len(data), self.obuf[di][1]))
+                        fed += 1
+                        continue
+                    self.log("[timeout] fed=%d got=%d（无更多输入帧）" % (fed, got))
                     break
                 idx, used = self._dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, self.cap_planes)
                 addr, length, _ = self.cbuf[idx]
@@ -866,6 +917,8 @@ def selftest():
     check(nr(IO_QUERYBUF) == 9 and dr(IO_QUERYBUF) == 3, "QUERYBUF nr=9 RW")
     check(IO_DQEVENT == 0x80885659, "DQEVENT=0x%08x (期望 0x80885659, v4l2_event=136)" % IO_DQEVENT)
     check(IO_S_FMT == 0xC0D05605, "S_FMT=0x%08x (Amlogic 6.18 实测 0xC0D05605, size=208)" % IO_S_FMT)
+    check(IO_QUERYBUF == 0xC0585605+4 and ct.sizeof(V4L2Buffer) == 88,
+          "QUERYBUF 命令号/尺寸对齐（实测 0xc0585609）")
     check(IO_G_FMT == 0xC0D05604, "G_FMT=0x%08x (Amlogic 6.18 实测 0xC0D05604)" % IO_G_FMT)
 
     print("== 3b. V4L2 ABI 对齐（真机 ENOTTY 根因，本地静态断言）==")
@@ -875,13 +928,13 @@ def selftest():
           "plane_fmt offset=%d (内核 20)" % getattr(V4L2PixFormatMplane, "plane_fmt").offset)
     check(getattr(V4L2PixFormatMplane, "num_planes").offset == 180,
           "num_planes offset=%d (内核 180)" % getattr(V4L2PixFormatMplane, "num_planes").offset)
-    check(getattr(V4L2Format, "fmt").offset == 4,
-          "v4l2_format.fmt offset=%d (内核 4)" % getattr(V4L2Format, "fmt").offset)
+    check(getattr(V4L2Format, "fmt").offset == 8,
+          "v4l2_format.fmt offset=%d (aarch64 union 含指针，8 字节对齐 ⇒ 8)" % getattr(V4L2Format, "fmt").offset)
     check(ct.sizeof(V4L2PlanePixFormat) == 20, "v4l2_plane_pix_format sizeof=%d (内核 20)" % ct.sizeof(V4L2PlanePixFormat))
 
     print("== 4. 结构体尺寸（固定 64 位布局，与 arm64 LP64 一致）==")
-    check(ct.sizeof(V4L2Buffer) == 96, "v4l2_buffer sizeof=%d (6.18=96, 老内核=88)" % ct.sizeof(V4L2Buffer))
-    check(ct.sizeof(V4L2PixFormatMplane) == 204, "v4l2_pix_format_mplane sizeof=%d (Amlogic 204)" % ct.sizeof(V4L2PixFormatMplane))
+    check(ct.sizeof(V4L2Buffer) == 88, "v4l2_buffer sizeof=%d (内核 88，strace 0xc0585609)" % ct.sizeof(V4L2Buffer))
+    check(ct.sizeof(V4L2PixFormatMplane) == 200, "v4l2_pix_format_mplane sizeof=%d (配合 fmt@8 得 F=208)" % ct.sizeof(V4L2PixFormatMplane))
     check(ct.sizeof(V4L2Format) == 208, "v4l2_format sizeof=%d (Amlogic 208)" % ct.sizeof(V4L2Format))
     check(ct.sizeof(V4L2Plane) == 64, "v4l2_plane sizeof=%d (期望 64)" % ct.sizeof(V4L2Plane))
     check(ct.sizeof(V4L2RequestBuffers) == 20, "v4l2_requestbuffers sizeof=%d (含 reserved[2]=20)" % ct.sizeof(V4L2RequestBuffers))
@@ -974,9 +1027,11 @@ def selftest():
         check(s.streamon_out == 1 and s.streamon_cap == 1,
               "%-6s STREAMON OUT/CAP 各一次" % fmt)
         check(s.cap_sizeimage > 0, "%-6s CAP sizeimage=%d（非 0）" % (fmt, s.cap_sizeimage))
-        expect_ev = 0 if fmt == "mjpeg" else 1
-        check(s.dqevent == expect_ev,
-              "%-6s DQEVENT=%d（期望 %d，帧内格式不阻塞等）" % (fmt, s.dqevent, expect_ev))
+        # 帧内格式（mjpeg/avs1/mvc）不阻塞等事件；其他格式最多一次 DQEVENT。
+        # 加了 select 超时保护后，事件未就绪时会跳过 DQEVENT，故只校验上界。
+        max_ev = 0 if fmt in ("mjpeg", "avs1", "mvc", "avs2") else 1
+        check(s.dqevent <= max_ev,
+              "%-6s DQEVENT=%d（上限 %d，帧内格式不阻塞等）" % (fmt, s.dqevent, max_ev))
     # MJPEG 专项：驱动首次回报 sizeimage=0 时，调用方必须主动 S_FMT 回写
     r0 = run_v4l2_sim("mjpeg", j1 + j2, fake_gfmt_zero=True)
     s0 = r0["sim"]
