@@ -568,18 +568,15 @@ class V4L2Sim:
 
 def run_v4l2_sim(fmt, es, fake_gfmt_zero=False, cap_size=(1280, 720)):
     """用构造 ES 跑完整 decode()，返回 ioctl 统计；全程本机内存，不碰设备。"""
-    global _libc
+    global libc
     sim = V4L2Sim(fmt, len(frame_split(fmt, es)), fake_gfmt_zero, cap_size)
-    # 注入桩代替 libc：模拟层不需要真 libm，Windows 本机也没有 libc.so.6。
-    # 桩必须可调用，因为生产代码里统一写 _libc()（libc() 函数返回缓存的 CDLL）。
-    class StubLib:
-        def __call__(self): return self
-    stub = StubLib()
+    # 生产代码统一走 libc() 工厂；自测把工厂替换成返回桩的函数（本机无 libc.so.6）。
+    stub = lambda: None
     stub.ioctl, stub.mmap, stub.munmap = sim.ioctl, sim.mmap, sim.munmap
     sel = __import__("select")
-    old = (_libc, os.open, os.close, sel.select)
+    old = (libc, os.open, os.close, sel.select)
     try:
-        _libc = stub
+        libc = lambda: stub
         os.open = lambda path, flags: 99
         os.close = lambda fd: None
         sel.select = lambda r, w, x, t: ([99], [], []) if sim.cap_ready else ([], [], [])
@@ -587,7 +584,7 @@ def run_v4l2_sim(fmt, es, fake_gfmt_zero=False, cap_size=(1280, 720)):
         out = list(dec.decode(es, max_frames=len(frame_split(fmt, es))))
         return {"frames": len(out), "sim": sim, "fed_bytes": sim.out_fed}
     finally:
-        _libc, os.open, os.close, sel.select = old
+        libc, os.open, os.close, sel.select = old
 
 # ---------------------------------------------------------------- 解码器
 class V4L2Decoder:
@@ -607,7 +604,7 @@ class V4L2Decoder:
             print(*a)
 
     def xioctl(self, req, arg):
-        r = _libc().ioctl(self.fd, req, ct.byref(arg) if hasattr(arg, "_fields_") else arg)
+        r = libc().ioctl(self.fd, req, ct.byref(arg) if hasattr(arg, "_fields_") else arg)
         if r < 0:
             e = ct.get_errno()
             raise OSError(e, "%s ioctl 0x%08x" % (os.strerror(e), req))
@@ -623,7 +620,7 @@ class V4L2Decoder:
                 except OSError: pass
             for base, bufs in ((b"", self.obuf), (b"", self.cbuf)):
                 for m, a, l in bufs:
-                    _libc().munmap(m, l)
+                    libc().munmap(m, l)
             os.close(self.fd)
             self.fd = -1
 
@@ -665,7 +662,7 @@ class V4L2Decoder:
             pl = b.m.planes
             length = pl[0].length if planes else b.bytesused
             off = pl[0].m.offset if planes else b.m.offset
-            addr = _libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
+            addr = libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
             if addr in (None, ct.c_void_p(-1).value):
                 raise OSError(ct.get_errno(), "mmap 失败")
             bufs.append((addr, length, off))
