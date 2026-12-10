@@ -9,8 +9,9 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 > 包含内核模块源码、galcore 驱动补丁、V4L2 编码前端、守护进程、前端注入脚本与验证探针。
 > 目标平台是 fnOS 1.2.x（Debian 12 底座，内核 6.18.18.c1151 / c1191 / c1278）。
 
-> **最新版本：v6.3.1（2026-12-09）** — `OES∕P-hwaccel.v6.3.1.fpk`，668,199,759 字节，
-> MD5 `de8ba99191038ef46cfa6e088281480a`。下载见
+> **最新版本：v6.3.3（2026-12-10）** — `OES∕P-hwaccel.v6.3.3.fpk`。
+> 本版首次把已端到端验证的 `bin/oes-vdec.py` 纳入安装包，安装后位于
+> `/usr/local/oes-hwaccel/bin/oes-vdec.py`。文件大小与 MD5 见
 > [Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest)。
 > 应用内「检查更新」用的就是这里的 release 列表，发版后自动可被检测到。
 
@@ -195,7 +196,7 @@ QUERYBUF 的 ioctl 必须按结构体实际尺寸动态生成，硬编码旧值�
 用构造 ES 把三个格式各自的 `decode()` 完整状态机跑了一遍——
 `S_FMT(OUT)` → `REQBUFS(OUT)` → 喂流 → `STREAMON(OUT)` → `SOURCE_CHANGE`/`G_FMT(CAP)` →
 `REQBUFS(CAP)` → `STREAMON(CAP)` → `DQBUF`，每路出 3 帧。
-全量 `--selftest` 共 **86 项断言全通过**，逐格式核对 `S_FMT` 次数、REQBUFS 数量、QBUF/DQBUF 次数、
+全量 `--selftest` 共 **116 项断言全通过**，逐格式核对 `S_FMT` 次数、REQBUFS 数量、QBUF/DQBUF 次数、
 STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`、
 以及 `G_FMT` 回报 `sizeimage=0` 时主动回写。
 该模拟还抓出并修复了一个真实缺陷：`_qbuf()` 过去直接写 `b.m.planes[0]`，而多平面 QBUF 必须先
@@ -240,7 +241,7 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 **最终对账（2026-12-10，17 项全表）**：
 
-> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 经 strace 逐字节对齐 C 工具，已修复整条 ABI：`libc()` 工厂误用；`v4l2_format` 的 union 在 aarch64 因含指针成员按 8 字节对齐，`fmt` 必须从 offset 8 开始（`V4L2Format` 需显式补 4 字节 pad、`pix_mp`=200，总 208，`S_FMT=0xC0D05605`）；`V4L2Buffer` 按内核头重排为 88 字节（`QUERYBUF=0xC0585609`）；`S/G_PARM` nr=22/21；`OUTPUT/CAPTURE_MPLANE`=10/9；STREAMON 等简单类型必须传指针（byref）；QUERYBUF / DQBUF 都必须自带 planes 数组。真机 strace 已证明 **S_FMT / REQBUFS / QUERYBUF / mmap / STREAMON / QBUF / DQBUF 全部 `ret=0`**，`REQBUFS -EINVAL` 已消除，驱动回报 coded 尺寸与 C 工具一致（2048×1088）。
+> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 经 strace 逐字节对齐 C 工具，已修复整条 ABI；**自 v6.3.3 起该脚本随 fpk 安装到 `/usr/local/oes-hwaccel/bin/oes-vdec.py`**：`libc()` 工厂误用；`v4l2_format` 的 union 在 aarch64 因含指针成员按 8 字节对齐，`fmt` 必须从 offset 8 开始（`V4L2Format` 需显式补 4 字节 pad、`pix_mp`=200，总 208，`S_FMT=0xC0D05605`）；`V4L2Buffer` 按内核头重排为 88 字节（`QUERYBUF=0xC0585609`）；`S/G_PARM` nr=22/21；`OUTPUT/CAPTURE_MPLANE`=10/9；STREAMON 等简单类型必须传指针（byref）；QUERYBUF / DQBUF 都必须自带 planes 数组。真机 strace 已证明 **S_FMT / REQBUFS / QUERYBUF / mmap / STREAMON / QBUF / DQBUF 全部 `ret=0`**，`REQBUFS -EINVAL` 已消除，驱动回报 coded 尺寸与 C 工具一致（2048×1088）。
 >
 > **端到端已打通（2026-12-10）**：此前 CAP 侧 SIGSEGV 经 strace 定位并非 DQBUF 本身，而是 `close()` 解包顺序错误——`bufs` 三元组是 `(addr, length, offset)`，旧代码 `for m,a,l in bufs` 把 **offset 当长度**传给 `munmap`，产生 `munmap(addr,0)` 与 `munmap(addr,1GB)`，解映射掉 Python 堆后在退出时崩于 `si_addr=NULL`（所以 `faulthandler` 抓不到栈）。同批修掉三个真问题：① DQBUF 缺 planes 数组（ctypes 解引用 NULL）；② OUT 缓冲用 `fed % nout` 盲目绕回、从不 DQBUF 回收 ⇒ 第 9 帧 `-EINVAL`，改为 C 工具式 `ofree[]` 池；③ CAP 为 NV12M 双平面，旧代码只 mmap plane0、QBUF 时 plane1 length=0 ⇒ STREAMON 成功但永不出帧，改为逐平面 mmap/QBUF/拼接。另补 AVS2 专用分帧器（`00 00 01 B3/B6` 图像起始码，对齐 C 工具 `is_pic_start`），旧通用 Annex-B 把一帧拆成 2+ 个 NAL（882 段 vs 正确 432 帧），导致解码器只认首帧。真机 AVS2 4K 全量 **428 帧 / 13.34s ≈ 32fps**，与 C 工具 429 帧一致（Python 的 ctypes 与双平面拼接有额外开销）。自测 **116 项全过**（新增 6 项根因回归断言）。
 
@@ -664,10 +665,10 @@ ffprobe /tmp/t.hevc
 
 ## 七、版本历史
 
-> **共计 107 个交付版本**（2026-09-29 → 2026-12-09）。按代际折叠，默认展开最新一代；每个版本一行，完整的技术细节在对应 release / 交付说明里。
+> **共计 109 个交付版本**（2026-09-29 → 2026-12-10）。按代际折叠，默认展开最新一代；每个版本一行，完整的技术细节在对应 release / 交付说明里。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.3.1</b>（2026-11-28 ~ 12-09，26 个版本）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.3.3</b>（2026-11-28 ~ 12-10，28 个版本）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包交付</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
@@ -697,6 +698,8 @@ ffprobe /tmp/t.hevc
 | **v6.2.19** | 12-04 | 固件路径真 bug：安装期直建 wave/monet.bin 软链 + daemon-reload |
 | **v6.3.0** | 12-09 | 去风扇版（风扇移出主包）+ 内置硬件全通检测面板 + GPU 判据修正 |
 | **v6.3.1** | 12-09 | GPU OpenCL 安装即生效 + 应用入口/面板四项完善（socket 就绪等待、VERSION 权威源、检查更新容错、报告落盘） |
+| **v6.3.2** | 12-10 | 4K50 与全格式实测口径纠正；Python 解码器 ABI 与端到端修复（当时未纳入 fpk） |
+| **v6.3.3** | 12-10 | 将已修复的 `oes-vdec.py` 正式纳入 fpk；安装后即可使用，包内 README 与发布口径一致 |
 
 </details>
 
