@@ -21,7 +21,7 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 | 单元 | 能力 | 实现要点 |
 |---|---|---|
 | **VPU 解码** | **11 种硬件可解格式全部有统一入口**：HEVC / H.264 / VP9 / VC-1 / AVS2 / AVS1 / MJPEG / MPEG-1 / MPEG-2 / MPEG-4 / H.264 MVC（`oes-vdec-all`）；前 8 种实机打通，后 3 种已补齐专用分帧与时序、源码级就绪 | 纯 Python ctypes 全格式解码器 `bin/oes-vdec.py` + 统一入口 `bin/oes-vdec-all`，内置各格式已验证参数；复用厂商 `amvdec_*` 模块 |
-| **VPU 编码** | H.264 1080p ≈48fps；HEVC 1080p 8bit（Wave420L 48.9fps、零错误） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
+| **VPU 编码** | H.264 1080p ≈36~48fps；HEVC 1080p 8bit（Wave420L 48.9fps、零错误）；10bit 编码硬件不支持（编码器只收 8bit 输入） | 自研 V4L2 m2m 前端 `oes_venc_m2m` + 用户态守护进程 `oes_vencd` |
 | **NPU** | 相册人脸检测/识别，单次推理 5.7~5.9ms | galcore 6.4.6 在新 DT 上跑通（genpd 上电 + 解复位 + 64MB 连续池） |
 | **GPU** | Mali-G52 频率/占用读数；**OpenCL 3.0 可用**（1080p tonemap 4.9ms、4K→1080p 缩放 3.3ms） | 读厂商 `mpgpu/*` sysfs；OpenCL 走同芯片 `libMali.so` 作 ICD （kbase，不依赖 DRM），**安装包自动部署**，见 §2.7 |
 | **界面** | 资源管理页新增 VPU 页签、GPU/VPU 对半环、桌面磁贴；桌面「打开」进入**硬件全通检测面板**（可导出脱敏 txt 报告） | 前端注入（不修改原厂文件，整目录换名绕缓存）+ 独立 panel 服务（unix socket，见 §2.9） |
@@ -98,7 +98,8 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **H.266 / VVC 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **AVS3 解码** | ❌ 芯片硬限制 | 微码条目根本不存在 |
 | **杜比视界 / HDR10+ / CUVA** | ⚠️ **DV 解码+RPU 元数据透传：双方模块同源、能力相同**（反编译证实，见 §2.6）；本机合成/显示两端都做不了 | 已具备与 QWRT 相同的内核 DV 通路（`vdec_set_dv_metawithel` / `aml_bind_dv_buffer` / `"DolbyVision":true`）；真 DV 输出受 eFuse+P010+HDMI 禁用限制，另提供 `--dovi-bl` 基础层降级 |
-| **HEVC 10bit 编码** | ❌ 驱动输出格式限制 | 驱动 OUTPUT 格式只到 8bit |
+| **HEVC 10bit 编码** | ❌ 编码器硬限制（两边都不可能） | 编码器只接受 8bit 输入（本机实测支持 `YUV420P / NV12M / NV21M`，无 `P010`）。
+**QWRT 同样做不到，且更差**：其 `encoder.ko` 直接报 `The chip is not support hcodec avc encoder!!`、`vpu.ko` 报 `Chip efuse disabled H265` / `The chip is not support hevc encoder`，而且它没有编码用户态。本项目的 8bit HEVC 硬编是靠自研 V4L2 前端绕开这条路才打通的 |
 | **H.264 多路编码** | ✅ **实机验证可行（并发）** | QWRT 靠 `amvenc_multi`；我们的 `oes_venc_m2m` **驱动支持多实例并发**（实测推翻"只能串行"的旧假设）。`bin/oes-venc-multi.py` 已按实测并发模型重写：720p 单路 73fps / 两路各 43fps（总 86）/ 三路各 31fps（总 93）；1080p 单路 36fps / 两路各 20fps（总 40）。并发时每路 ffmpeg 仅占 20~33% CPU、系统 idle≈60%，确证硬件编码 |
 | **原厂 Mali OpenCL / Vulkan** | ✅ **OpenCL 实机打通；Vulkan 仍不通** | 系统栈确实坏（`rusticl.icd` 指向不存在的 `libRusticlOpenCL.so.1`，`clinfo` 0 平台；Vulkan/GLES 只剩 llvmpipe，`GL_RENDERER=llvmpipe`、`software_render=yes`）。但用 g12b 专用 `libMali.so` 作 ICD 加载后 **Mali-G52 r0p0 / OpenCL 3.0 可用**，走 `/dev/mali0` 的 kbase，**不需要 `/dev/dri`**。工具 `bin/oes-gpu-ocl.sh`（install/probe/bench）。Vulkan 需 ARM 的 Vulkan ICD 入口，尚未打通 |
 | **JPEG 编码用户态入口** | ❌ **实机确认不可用** | `jpegenc.ko` 已加载（refcount 0）但**没有 `/dev/jpegenc`、`/proc/devices` 无 jpeg major、DT 无 jpeg 节点、platform driver 零设备绑定**。根因：`init_jpegenc_device()` 在 probe 里调用，DT 无节点 ⇒ probe 永不触发 ⇒ `register_chrdev` 从不执行。要启用必须 DTB 注入 jpeg 节点（headless NAS 价值低）。`bin/oes-jpegenc.py` 保留为协议实现参考与 `--probe` 探测 |
@@ -109,7 +110,8 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 > 上一版三个 📦 项已全部上机验证 —— **多路编码与 HDR 元数据两项实机可用**（见上行实测数据），
 > **JPEG 编码实机确认不可用**（DT 无节点，probe 不触发，非软件能补）。
 > 两项"本地无解"也重新验证：**Mali OpenCL 已打通**（关键是用同芯片 `libMali.so` 作 ICD，不依赖系统图形栈），
-> **4K50 仍受限制**：不是 tonemap，而是 4K 10bit 硬解吞吐只有 32fps（见 §2.8）。全程未重启、未动 `oes-vencd`、未覆盖系统库。
+> **4K50 仍受限制**：不是 tonemap。解码侧 4K 10bit 随码率在 32~67fps 之间（见 §2.8），
+> 但整链转码受 1080p 硬编 36fps 与 tonemap 两道叠加，4K50 输入无法实时出片。全程未重启、未动 `oes-vencd`、未覆盖系统库。
 
 #### 附：QWRT 拆包取证（2026-12-09，一手证据）
 
@@ -266,9 +268,10 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
   `capture driver encode error`，等几十秒自动恢复。设计行为，考虑后续改成排队。
 - **AVS2 虽打通，但 mediasrv 用不上**：设备自带 ffmpeg 没有 avs2 解码器，需自编带 avs2 的 ffmpeg，
   或用独立 `avs2dec` 做离线转码。
-- **4K50 Main10 实时转码不可行**：实测数据见 §2.8 —— 4K 10bit 硬解 32fps、GPU tonemap ≈51fps、
-  1080p 硬编 67fps，串行合计 ≈15fps、三段流水线理论 ≈32fps。**瓶颈是硬解吞吐，不是 tonemap**
-  （tonemap 已被 GPU 从 131.8ms 压到 4.9ms）。所以 4K 50fps 做不到，但 4K→1080p 的 30fps 档可行；
+- **4K50 要分开看：能解码，但整链转码到不了**。解码侧 4K 10bit 实测 32~67fps（看码率，见 §2.8），
+  6.5 Mbps 源已达 67fps，60 Mbps 源 48fps，真实高熵片源约 32fps。但**转码整链**还要加
+  GPU tonemap（4K ≈19.6ms/帧）与 **1080p 硬编 36fps** 两道，串行合计 ≈15fps、三段流水线理论 ≈32fps
+  ⇒ 4K50 输入无法实时转码出片，4K→1080p 的 30fps 档可行。**瓶颈依次是熵解码/带宽 → 编码器吞吐**，不是 tonemap；
   且一条命令串「硬解+硬编」会 `-EINVAL`，必须按 `oes-transcode` 的三段式跑。
 - **前端注入依赖具体页面结构**：fnOS 升级后 chunk 名与模块导出顺序会变，需重新定位锚点。
 
@@ -434,12 +437,19 @@ oes-gpu-ocl.sh bench
 
 **解码（`hevc_v4l2m2m`，驱动 `aml-vcodec-dec`）**
 
-| 格式 | 分辨率 | 帧数/耗时 | 结果 |
-|---|---|---|---|
-| HEVC 8bit | 1080p | 60 / 0.45s | **133 fps**（capture=NM21） |
-| HEVC 8bit | 4K | 60 / 1.17s | **51 fps** |
-| HEVC 10bit | 1080p | 60 / 0.58s | **103 fps**（需 `LD_PRELOAD=lib/oes_vdec_fix.so`） |
-| HEVC 10bit | 4K | 30 / 0.93s | **32 fps**（同上） |
+| 格式 | 分辨率 | 源码率 | 帧数/耗时 | 结果 |
+|---|---|---|---|---|
+| HEVC 8bit | 1080p | 6.4 Mbps | 60 / 0.45s | **133 fps**（capture=NM21） |
+| HEVC 8bit | 4K | 6.4 Mbps | 120 / 1.70s | **71 fps**（不转格式；含 NV21→yuv420p 约 55 fps） |
+| HEVC 10bit | 1080p | 6.5 Mbps | 60 / 0.58s | **103 fps**（需 `LD_PRELOAD=lib/oes_vdec_fix.so`） |
+| HEVC 10bit | 4K | 6.5 Mbps | 120 / 1.78s | **67 fps**（同上） |
+| HEVC 10bit | 4K | 60 Mbps | 90 / 1.88s | **48 fps**（同上） |
+| HEVC 10bit | 4K | 真实高熵片源 | 30 / 0.93s | **32 fps**（同上，早期实测） |
+
+> **关键：解码速度取决于码率，不是一个固定值。** 同一台机器、同一时钟（`vdec_hevc` 666 MHz、
+> `vdec_1` 800 MHz，均满频），4K 10bit 在 6.5 Mbps 合成源上 67 fps、在 60 Mbps 上 48 fps、
+> 真实高熵 HDR 片源约 32 fps。说明瓶颈是**熵解码与内存带宽**，不是时钟——
+> 所以"能不能 4K50 实时"要看你片源的码率，不能一句话定死。
 
 > ⚠️ **重要修正**：此前记为"10bit HEVC 硬解不可能"，实测是**缺 `libv4l2fmtfix` 预加载**
 > 导致 capture 协商成 `yuv420p10le` 后零帧。加上 `LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so`
