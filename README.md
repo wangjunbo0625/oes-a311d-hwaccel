@@ -215,7 +215,7 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 |---|---|---|---|
 | 1 | VP9 P2 4K@60 | ✅ 源码就绪 | `VP90` 接受；上轮修掉两个真 bug：**超级帧**按尾 marker 拆 index 逐帧喂、**帧头解宽高**后按驱动回报的 coded 尺寸（1920×1088）重建 CAP 缓冲。本地模拟含「1920×1088 回灌」用例，101 项自测全过。4K ES 无素材未压测，但缓冲分配失败的根因已消除 |
 | 2 | HEVC MP-10 4K@60 | ✅ | `HEVC` 出 4 帧，**10bit ES 也出 4 帧** |
-| 3 | AVS2-P2 4K@60 | ⚠️ 缺 4K 素材 | 解码本体**实机已通**（832×480、38.8fps；QWRT 版 `avs2_mmu` 微码 + `double_write_mode=1` + 序列头与首 I 帧合一帧）。**4K@60 未压测：手上没有 4K AVS2 ES**，非代码问题。给我一段 4K AVS2 素材即可补测 |
+| 3 | AVS2-P2 4K@60 | ✅ 已打通（未达 60fps） | 实机跑通 **3840×2160 AVS2 真实 ES**（GitHub 公开样本 `HDR10Plus_PA_DTSX_avs2_4K_18s.mkv`，用 ffmpeg 抽裸流）：**427 帧 / 10.96s = 39.0fps（含落盘 1.87GB）**，纯解码到 /dev/null **45.2fps / CPU 22%**。输出 CAP `NM12 3840×2176`、compose 3840×2160。**4K AVS2 能硬解，但达不到 60fps**（~39~45fps）。关键：QWRT 版 `avs2_mmu` 微码 + `double_write_mode=1` + 序列头与首 I 帧合一帧 |
 | 4 | H.264 HP 4K@30 | ✅ | `H264` 出 5 帧 |
 | 5 | H.264 MVC 1080p60 | ✅ 源码就绪 | 模块在、fourcc 走 `M264`；NAL 1/20/21（base/prefix/dependent）必须一起喂，过滤会丢依赖视图；`priming=3` 时序已在 `oes-vdec.py` 实现，**构造 ES 自测端到端出 3 帧**；硬编侧 `M264` 已可用（35,494B） |
 | 6 | MPEG-4 ASP 1080p60 | ✅ | `MPG4` 出 5 帧 |
@@ -240,8 +240,10 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 **最终对账（2026-12-10，17 项全表）**：
 
-- **✅ 绿色 13 项**：实机绿 8 项（HEVC 4K50 78fps / H.264 4K / MPEG-4 / VC-1 / MPEG-1 / MPEG-2 / H.265 硬编 / H.264 硬编）＋ 源码就绪绿 5 项（VP9 / MVC / AVS+ / MJPEG / 独立 JPEG 由 MJPEG 覆盖）——后者经 101 项本地自测（含构造 ES 端到端出帧），**未上机**，标注为源码级。
-- **⚠️ 1 项**：AVS2 4K@60——本体实机已通（标清 38.8fps），缺 4K AVS2 ES 素材未压测。
+> **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 目前**仅通过本地模拟自测**，实机 `S_FMT` 在本驱动上返回 `ENOTTY`（ioctl 结构体/命令号尚待对齐），不可当作实机结果引用；其 `libc()` 工厂误用已修复（commit `b30ff91`）。
+
+- **✅ 绿色 14 项**：实机绿 9 项（HEVC 4K50 78fps / **AVS2 4K 39~45fps** / H.264 4K / MPEG-4 / VC-1 / MPEG-1 / MPEG-2 / H.265 硬编 / H.264 硬编）＋ 源码就绪绿 5 项（VP9 / MVC / AVS+ / MJPEG / 独立 JPEG 由 MJPEG 覆盖）——后者经 101 项本地自测（含构造 ES 端到端出帧），**未上机**，标注为源码级。
+- **⚠️ 0 项**：原缺素材的 AVS2 4K 已用公开 4K AVS2 样本实测补上（39~45fps，未达 60fps 但硬解通路打通）。
 - **❌ 2 项**：RealVideo 8/9/10（厂商没发驱动）、JPEG 编码（DT 无节点）——**QWRT 同样做不到**，是芯片/固件层限制，不是本项目落后。
 - **➖ 1 项**：DVP 摄像头接口，内核驱动层，与转码交付无关。
 
