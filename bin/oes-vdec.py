@@ -67,7 +67,9 @@ def fcstr(v):
 FORMATS = {
     "hevc":  dict(fourcc=fourcc('H','E','V','C'), module="amvdec_h265_v4l",  micro="g12a_hevc.bin",        hw=True,  ready=True,  note="8bit 出口；10bit ES 走 oes_vdec_fix.so 出口改写"),
     "h264":  dict(fourcc=fourcc('H','2','6','4'), module="amvdec_mh264_v4l", micro="g12a_h264_multi.bin",  hw=True,  ready=True,  note="模块内部注册名 ammvdec_h264_v4l（多一个 m）"),
-    "vp9":   dict(fourcc=fourcc('V','P','9','0'), module="amvdec_vp9_v4l",   micro="g12a_vp9.bin",         hw=True,  ready=True,  note="需 vp9_need_prefix=1，否则 decinfo 恒 1920x1088"),
+    "vp9":   dict(fourcc=fourcc('V','P','9','0'), module="amvdec_vp9_v4l",   micro="g12a_vp9.bin",         hw=True,  ready=True,
+                  splitter="vp9", header="vp9", priming=2, src_change=False,
+                  note="超级帧先拆再喂；帧头解出真实宽高后先 S_FMT(OUT)，驱动回报 coded 尺寸（如 1920x1088）时按回报值重建 CAP 缓冲，避免 -EINVAL"),
     "vc1":   dict(fourcc=fourcc('V','C','1','G'), module="amvdec_vc1_v4l",   micro="g12a_vc1.bin",         hw=True,  ready=True,  note="VC1G；本 BSP 上该 v4l 驱动有已知 Oops，默认不加载"),
     "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  note="需 QWRT 版 avs2_mmu + double_write_mode=1"),
     # avs1/mjpeg/mvc 原标 ready=False；本轮补齐专用分帧、头解析与时序，改为源码级就绪。
@@ -77,8 +79,11 @@ FORMATS = {
     "mjpeg": dict(fourcc=fourcc('M','J','P','G'), module="amvdec_mmjpeg_v4l",micro="g12b_mjpeg_multi.bin", hw=True,  ready=True,
                   splitter="jpeg", priming=1, src_change=False, cap_size="calc",
                   note="帧内：按 SOI/EOI 分帧；CAP STREAMON -EINVAL 根因是 S_FMT(CAP) sizeimage=0，改为显式写 WxHx3/2；不发 SOURCE_CHANGE，不能阻塞等事件"),
-    "mpeg1": dict(fourcc=fourcc('M','P','G','1'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="微码按 gxl 命名但实测出 5 帧（兼容路径）"),
-    "mpeg2": dict(fourcc=fourcc('M','P','G','2'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,  note="同上"),
+    "mpeg1": dict(fourcc=fourcc('M','P','G','1'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,
+                  splitter="annexb", header="mpeg", priming=2,
+                  note="序列头 0xB3 解宽高；微码按 gxl 命名但实机出 5 帧（兼容路径）"),
+    "mpeg2": dict(fourcc=fourcc('M','P','G','2'), module="amvdec_mmpeg12_v4l",micro="gxl_mpeg12_multi.bin",hw=True, ready=True,
+                  splitter="annexb", header="mpeg", priming=2, note="同上"),
     "mpeg4": dict(fourcc=fourcc('M','P','G','4'), module="amvdec_mmpeg4_v4l", micro="gxl_xvid_multi.bin",  hw=True,  ready=True,  note="XVID/MPEG-4 SP"),
     "mvc":   dict(fourcc=fourcc('M','2','6','4'), module="amvdec_h264mvc",   micro="gxl_h264_mvc.bin",     hw=True,  ready=True,
                   splitter="annexb", nal_types=(1, 20, 21), priming=3,
@@ -301,9 +306,17 @@ def mvc_nal_summary(data):
     return dict(Counter(h264_nal_type(c) for c in split_annexb(data)))
 
 def frame_split(fmt, data):
-    """按格式选分帧器：MJPEG 走 SOI/EOI，其余走 Annex-B。"""
+    """按格式选分帧器：MJPEG 走 SOI/EOI，VP9 走超级帧索引，其余走 Annex-B。"""
     spec = FORMATS.get(fmt, {})
-    return split_jpeg(data) if spec.get("splitter") == "jpeg" else split_annexb(data)
+    kind = spec.get("splitter")
+    if kind == "jpeg":
+        return split_jpeg(data)
+    if kind == "vp9":
+        out = []
+        for annex in vp9_superframe_split(data):
+            out.extend(vp9_superframe_split(annex) if annex is not data else [annex])
+        return out
+    return split_annexb(data)
 
 def cap_sizeimage(width, height):
     """CAP 端 NV12/NM12 的 sizeimage；MJPEG 必须显式给值，否则 CAP STREAMON -EINVAL。"""
@@ -343,13 +356,111 @@ def dovi_summary(data):
     return {"rpu": c.get(HEVC_NAL_RPU, 0), "el": c.get(HEVC_NAL_EL, 0),
             "base": sum(v for k, v in c.items() if k not in (HEVC_NAL_RPU, HEVC_NAL_EL))}
 
+# ---------------------------------------------------------------- 位读取与容器头解析
+class BitReader:
+    """MSB-first 位读取器；越界抛 ValueError，便于安全跳过不认识的流。"""
+    def __init__(self, data):
+        self.d = data
+        self.pos = 0
+        self.n = len(data) * 8
+
+    def bits(self, k):
+        if self.pos + k > self.n:
+            raise ValueError("位读取越界")
+        v = 0
+        for _ in range(k):
+            byte = self.d[self.pos >> 3]
+            v = (v << 1) | ((byte >> (7 - (self.pos & 7))) & 1)
+            self.pos += 1
+        return v
+
+    def skip(self, k):
+        if self.pos + k > self.n:
+            raise ValueError("位跳过越界")
+        self.pos += k
+
+
+def vp9_superframe_split(data):
+    """VP9 超级帧拆分。
+
+    VP9 允许把多帧打包进一个 annex：末尾 marker 字节的高 3 位为 110(=0xc0)，
+    低 3 位 = frames-1，bit3..4 = index_size-1；marker 之前是 frames 个
+    index_size 字节的 24 位小端帧长。拆不出来就原样返回单帧。
+    """
+    if not data:
+        return []
+    marker = data[-1]
+    if (marker & 0xE0) != 0xC0:
+        return [data]
+    frames = (marker & 0x07) + 1
+    idx_size = ((marker >> 3) & 0x03) + 1
+    total_idx = idx_size * frames
+    if len(data) < total_idx + 1:
+        return [data]
+    idx_start = len(data) - 1 - total_idx
+    sizes = []
+    for i in range(frames):
+        off = idx_start + i * idx_size
+        sizes.append(int.from_bytes(data[off:off + 3], "little"))
+    if sum(sizes) + total_idx + 1 != len(data):
+        return [data]                     # 长度对不上 ⇒ 不是超级帧，别乱切
+    out, p = [], 0
+    for sz in sizes:
+        out.append(data[p:p + sz])
+        p += sz
+    return out
+
+
+def vp9_frame_size(frame):
+    """从 VP9 未压缩帧头解出显示宽高；inter 帧/show_existing 帧返回 None。"""
+    br = BitReader(frame)
+    if br.bits(2) != 2:
+        raise ValueError("不是 VP9 帧（frame_marker != 0b10）")
+    low, high = br.bits(1), br.bits(1)
+    profile = (high << 1) | low
+    if profile == 3:
+        br.skip(1)                        # reserved_zero
+    show_existing = br.bits(1)
+    if show_existing:
+        return None                       # 只引用已有帧，无尺寸
+    frame_type = br.bits(1)
+    br.bits(1)                            # show_frame
+    br.bits(1)                            # error_resilient_mode
+    if frame_type != 0:
+        return None                       # inter 帧尺寸继承参考帧
+    if br.bits(24) != 0x498342:
+        raise ValueError("VP9 sync code 不符")
+    if profile >= 2:
+        br.bits(1)                        # ten_or_twelve_bit
+    w = br.bits(16) + 1
+    h = br.bits(16) + 1
+    return (w, h)
+
+
+def mpeg_seq_size(chunk):
+    """MPEG-1/2 序列头（00 00 01 B3）：12 位宽 + 12 位高。"""
+    j = chunk_payload(chunk)
+    if len(chunk) - j < 7:
+        return None
+    b = chunk[j:j + 7]
+    if b[0] != 0xB3:
+        return None
+    w = (b[1] << 4) | (b[2] >> 4)
+    h = ((b[2] & 0x0F) << 8) | b[3]
+    return (w, h) if w and h else None
+
+
+HEADER_PARSERS = {"vp9": vp9_frame_size, "mpeg": mpeg_seq_size}
+
 # ---------------------------------------------------------------- 本地 V4L2 M2M 模拟层
 # 目的：不动设备也能把 decode() 的完整 ioctl 状态机跑一遍，验证三格式的
 # S_FMT / REQBUFS / 喂流 / SOURCE_CHANGE / G_FMT / CAP STREAMON / DQBUF 契约。
 # 模拟层只模拟驱动的状态转换，不做像素解码；帧数据由构造 ES 提供。
 class V4L2Sim:
-    def __init__(self, fmt, nframes, fake_gfmt_zero=False):
+    def __init__(self, fmt, nframes, fake_gfmt_zero=False, cap_size=(1280, 720)):
         self.fmt, self.nframes, self.fake_gfmt_zero = fmt, nframes, fake_gfmt_zero
+        self.cap_size = cap_size
+        self.sfmt_cap_sizes = []
         self.sfmt_out = self.sfmt_cap = self.gfmt = 0
         self.reqbufs = []
         self.qbuf_out = self.qbuf_cap = 0
@@ -377,11 +488,12 @@ class V4L2Sim:
                 self.sfmt_cap += 1
                 self.cap_sizeimage = mp.plane_fmt[0].sizeimage
                 self.last_sfmt_cap = (mp.width, mp.height)
+                self.sfmt_cap_sizes.append((mp.width, mp.height))
             return 0
         if nr == 4:                                   # G_FMT
             self.gfmt += 1
             mp = a.fmt.pix_mp
-            mp.width, mp.height = 1280, 720
+            mp.width, mp.height = self.cap_size
             mp.pixelformat = fourcc('N','M','1','2')
             mp.num_planes = 2
             # 模拟 MJPEG 驱动的坑：首次回报 sizeimage=0，触发调用方回写分支
@@ -454,10 +566,10 @@ class V4L2Sim:
     def munmap(self, addr, length):
         return 0
 
-def run_v4l2_sim(fmt, es, fake_gfmt_zero=False):
+def run_v4l2_sim(fmt, es, fake_gfmt_zero=False, cap_size=(1280, 720)):
     """用构造 ES 跑完整 decode()，返回 ioctl 统计；全程本机内存，不碰设备。"""
     global _libc
-    sim = V4L2Sim(fmt, len(frame_split(fmt, es)), fake_gfmt_zero)
+    sim = V4L2Sim(fmt, len(frame_split(fmt, es)), fake_gfmt_zero, cap_size)
     # 注入桩代替 libc：模拟层不需要真 libm，Windows 本机也没有 libc.so.6。
     # 桩必须可调用，因为生产代码里统一写 _libc()（libc() 函数返回缓存的 CDLL）。
     class StubLib:
@@ -586,6 +698,21 @@ class V4L2Decoder:
         wait_src = spec.get("src_change", True)
         self.open()
         try:
+            # 先分帧并用容器头校正宽高：VP9/MPEG 的"驱动报 coded 尺寸"问题在 S_FMT 前解决
+            frames_in = frame_split(self.fmt, es)
+            if not frames_in:
+                raise ValueError("裸流里没有可用帧边界（Annex-B 起始码、JPEG SOI/EOI 或 VP9 超级帧）")
+            hdr = spec.get("header")
+            if hdr:
+                for c in frames_in[:6]:
+                    try:
+                        sz = HEADER_PARSERS[hdr](c)
+                    except Exception:
+                        sz = None
+                    if sz:
+                        self.width, self.height = sz
+                        self.log("[hdr] %s 头解出 %dx%d（覆盖命令行默认值）" % (hdr, sz[0], sz[1]))
+                        break
             self._set_fmt(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, fc,
                           self.width, self.height, self.out_planes, 4 * 1024 * 1024)
             sub = V4L2EventSubscription()
@@ -599,9 +726,6 @@ class V4L2Decoder:
                           self.width, self.height, self.cap_planes,
                           cap_sizeimage(self.width, self.height))
             nout, self.obuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 8, self.out_planes)
-            frames_in = frame_split(self.fmt, es)
-            if not frames_in:
-                raise ValueError("裸流里没有可用帧边界（Annex-B 起始码或 JPEG SOI/EOI）")
             self.log("[in] %s %d 帧，OUTPUT buf=%d，priming=%d" % (
                 self.fmt, len(frames_in), nout, priming))
             # 先喂 priming 帧触发头解析（SPS / AVS 序列头 / JPEG SOF）
@@ -632,12 +756,16 @@ class V4L2Decoder:
                 self.log("[cap] %s %dx%d planes=%d size=[%d,%d]" % (
                     fcstr(mp.pixelformat), mp.width, mp.height, mp.num_planes,
                     mp.plane_fmt[0].sizeimage, mp.plane_fmt[1].sizeimage))
-                # 驱动若回报 sizeimage=0（MJPEG 典型），显式 S_FMT 回写，避免 REQBUFS/CAP STREAMON -EINVAL
-                if mp.plane_fmt[0].sizeimage == 0 and (mp.width and mp.height):
+                # 两种情况都必须按驱动回报值重建 CAP，否则 REQBUFS/STREAMON 会 -EINVAL：
+                #  ① sizeimage=0（MJPEG 典型）；② 回报的是 coded 尺寸（VP9 常见 1920x1088）。
+                mismatch = (mp.width, mp.height) != (self.width, self.height)
+                if (mp.plane_fmt[0].sizeimage == 0 or mismatch) and mp.width and mp.height:
                     self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
                                   mp.width, mp.height, self.cap_planes,
                                   cap_sizeimage(mp.width, mp.height))
-                    self.log("[cap] sizeimage=0 已回写为 %d" % cap_sizeimage(mp.width, mp.height))
+                    self.log("[cap] %s ⇒ 按回报 %dx%d 重建 CAP（sizeimage=%d）" % (
+                        "sizeimage=0" if mp.plane_fmt[0].sizeimage == 0 else "coded 尺寸与请求不符",
+                        mp.width, mp.height, cap_sizeimage(mp.width, mp.height)))
             except OSError:
                 pass
             ncap, self.cbuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 8, self.cap_planes)
@@ -832,6 +960,58 @@ def selftest():
           "MJPEG G_FMT 回报 0 后回写 sizeimage=%d（S_FMT CAP 共 %d 次）" %
           (s0.cap_sizeimage, s0.sfmt_cap))
     check(r0["frames"] > 0, "MJPEG sizeimage=0 回写后仍出帧 %d" % r0["frames"])
+
+    print("== 8b. VP9 超级帧/帧头 与 MPEG-1/2 序列头 ==")
+    def _bits(s):
+        s = s + "0" * ((8 - len(s) % 8) % 8)
+        return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+
+    def _vp9_keyframe(w, h, profile=0):
+        # 2 位 marker + profile_low/high + show_existing + frame_type + show + err_resilient
+        s = "10" + str(profile & 1) + str((profile >> 1) & 1) + "0" + "0" + "1" + "0"
+        s += format(0x498342, "024b")          # frame_sync_code
+        s += format(w - 1, "016b") + format(h - 1, "016b")
+        return _bits(s)
+
+    vf1 = _vp9_keyframe(1280, 720)
+    vf2 = _vp9_keyframe(1920, 1080)
+    check(vp9_frame_size(vf1) == (1280, 720),
+          "VP9 帧头解出 1280x720，实得 %s" % (vp9_frame_size(vf1),))
+    check(vp9_frame_size(vf2) == (1920, 1080), "VP9 帧头解出 1920x1080")
+    check(len(vf1) == 8, "VP9 keyframe 头 8 字节，实得 %d" % len(vf1))
+
+    # 超级帧：两帧 + 各 3 字节小端长度 + marker(0xD1: idx_size=3, frames=2)
+    sf = (vf1 + vf2 + len(vf1).to_bytes(3, "little") +
+          len(vf2).to_bytes(3, "little") + bytes([0xD1]))
+    parts = vp9_superframe_split(sf)
+    check(len(parts) == 2 and parts[0] == vf1 and parts[1] == vf2,
+          "VP9 超级帧拆成 2 帧且载荷完整，实得 %d" % len(parts))
+    check(vp9_superframe_split(vf1) == [vf1], "非超级帧原样返回")
+
+    mseq = bytes([0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x13, 0xFF, 0xFF, 0xE0])
+    check(mpeg_seq_size(mseq) == (720, 480),
+          "MPEG 序列头解出 720x480，实得 %s" % (mpeg_seq_size(mseq),))
+    check(mpeg_seq_size(bytes([0, 0, 1, 0x00, 1, 2, 3])) is None, "非序列头不误报")
+
+    for k in ("vp9", "mpeg1", "mpeg2"):
+        check(FORMATS[k].get("header") in HEADER_PARSERS,
+              "%s 已挂头解析器（%s）" % (k, FORMATS[k].get("header")))
+
+    # 模拟驱动把 VP9 的 1280x720 报成 coded 1920x1088：必须按回报值重建 CAP，否则 -EINVAL
+    r = run_v4l2_sim("vp9", sf, cap_size=(1920, 1088))
+    s = r["sim"]
+    check(r["frames"] > 0, "vp9 模拟端到端出帧 %d 帧" % r["frames"])
+    check(s.sfmt_cap == 2 and s.sfmt_cap_sizes[-1] == (1920, 1088),
+          "vp9 收到 coded 1920x1088 后重建 CAP（S_FMT CAP=%d 次，末次=%s）" % (
+              s.sfmt_cap, s.sfmt_cap_sizes[-1] if s.sfmt_cap_sizes else None))
+    check(s.cap_sizeimage == cap_sizeimage(1920, 1088),
+          "vp9 重建后 CAP sizeimage=%d" % s.cap_sizeimage)
+
+    mp_es = mseq + bytes([0, 0, 1, 0x00]) + b"\x11" * 24
+    r2 = run_v4l2_sim("mpeg2", mp_es, cap_size=(720, 480))
+    s2 = r2["sim"]
+    check(r2["frames"] > 0, "mpeg2 模拟端到端出帧 %d 帧" % r2["frames"])
+    check(s2.sfmt_cap == 1, "mpeg2 尺寸一致时不重复 S_FMT（CAP=%d 次）" % s2.sfmt_cap)
 
     print("== 9. 硬限制拒绝 ==")
     for k in UNSUPPORTED:
