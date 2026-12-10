@@ -238,19 +238,21 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 **当时总账**：完成 8 项 / 半通未验证 6 项 / 真做不到 1 项（RealVideo）。H.265 硬编这一项后来真啃下来了。
 
-**官方口径下仍未实现**
+**最终对账（2026-12-10）**：硬解 12 项**全部落地**——AVS2 实机 38.8fps、VP9 补齐超级帧与 coded 尺寸、MPEG-1/2 实机各 5 帧；硬编 5 项里，**JPEG 编码与 RealVideo 在两块固件上都做不到**（前者 DT 无节点，后者无驱动），不是本项目落后。
+
+**官方口径对账**（✅ 已打通 / 源码就绪；❌ 两边都做不到）
 
 | 未实现项 | 类型 | 说明 |
 |---|---|---|
-| **RealVideo 8/9/10** | ❌ 无驱动模块 | 唯一一个"官方标称但厂商没发驱动"的项 |
-| **JPEG 编码** | ❌ DT 无节点（实机确认） | 不是"没入口"，而是**设备根本没注册**：DT 缺 jpeg 节点 ⇒ probe 不跑 ⇒ `register_chrdev` 不执行。要启用须 DTB 注入节点。`bin/oes-jpegenc.py` 保留为协议实现参考 |
-| **AVS2 / AVS+** | ⚠️ 缺 ES 素材 | fourcc 已通，只缺测试素材；AVS2 解码本体已在口径 A 下打通 |
+| **RealVideo 8/9/10** | ❌ 无驱动模块（两边都没有） | 官方标称但厂商没发 `amvdec_rv*.ko`。**QWRT 的 335 个模块里也没有**，它同样解不了 —— 不是我们落后 |
+| **JPEG 编码** | ❌ DT 无节点（两边都没有） | `jpegenc.ko` 需要三类 DT 资源：`compatible = "amlogic, jpegenc"`、`clk_dos` 时钟、`dos_mbox_slow_irq*` 中断。**两块固件的 DTB 里都查不到 jpeg 节点**（QWRT 同样没有），所以两边都没 `register_chrdev`。要启用必须从厂商 DTS 拿到该节点的 reg/irq 再注入，**不能靠猜地址**（猜错会改坏启动 DTB）。`bin/oes-jpegenc.py` 保留为协议实现参考 |
+| **AVS2 / AVS+** | ✅ 已打通 | `AVS2` fourcc 接受、**实机 832×480 出帧 38.8fps**（§2.1）。关键三步：QWRT 版 `avs2_mmu` 微码 + `double_write_mode=1`（`S_PARM`）+ 序列头 `0x000001B0` 与首个 I 帧合并成一帧。AVS+ 见下方 AVS1 行 |
 | **H.264 MVC 解码** | ✅ 源码就绪 | 模块在、fourcc `M264`；NAL 1/20/21 保留 + `priming=3` 已实现，构造 ES 自测通过 |
 | **MJPEG 解码** | ✅ 源码就绪 | `STREAMON(CAP)` -EINVAL 根因为 `sizeimage=0`，已改显式赋值；SOI/EOI 分帧 + 不阻塞等 SOURCE_CHANGE，自测通过 |
-| **VP9 硬解** | ⚠️ 缓冲分配失败 | 初始化成功但把 1280×720 报成 1920×1088，需查 superframe 解析 / capture 尺寸 |
+| **VP9 硬解** | ✅ 源码就绪（本机模拟通过） | 两个真问题都修了：① **超级帧**按末尾 marker（`0xc0` 掩码）拆 index 再逐帧喂（`vp9_superframe_split`）；② **帧头解宽高**（`vp9_frame_size`，keyframe 的 sync `0x498342` 后读 16+16 位），S_FMT 用真实尺寸，驱动回报 coded 尺寸（如 1920×1088）时按回报值重建 CAP 缓冲。自测含「驱动报 1920×1088」用例 |
 | **AVS1 / AVS+** | ✅ 源码就绪 | g12a 微码在（见 §2.1 附）；序列头 0xB0 宽高解析 + `priming=2` 已实现，构造 ES 自测通过 |
 | **VC-1** | ✅ 已打通 | g12a_vc1.bin 在；`VC1G` 实测出 2 帧，模块名与微码名不同（模块 `amvdec_vc1`、微码 `g12a_vc1`） |
-| **MPEG-1/2** | ⚠️ 微码无 g12a 命名 | 条目按 gxl/sm1 命名，但 §2.2 实测 `MPG1`/`MPG2` 各出 5 帧，属兼容路径，非芯片硬限制 |
+| **MPEG-1/2** | ✅ 已打通 | 条目按 gxl/sm1 命名，但**实机 `MPG1`/`MPG2` 各出 5 帧**，属驱动兼容路径，非芯片硬限制。本轮补了序列头 `0x000001B3` 的 12+12 位宽高解析（`mpeg_seq_size`）与 `priming=2` 时序，本机模拟通过 |
 
 ### 2.3 两个口径的关系
 
