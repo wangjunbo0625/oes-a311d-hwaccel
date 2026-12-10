@@ -775,7 +775,7 @@ ffprobe /tmp/t.hevc
 |---|---|
 | [`docs/BUILD.md`](docs/BUILD.md) | 从源码到 fpk 的完整链路：载荷结构、manifest 规则、编译、打包、验证 |
 | [`docs/PITFALLS.md`](docs/PITFALLS.md) | 工程注意事项（含测试方法），动手前建议先读 |
-| [`docs/VERSIONS.md`](docs/VERSIONS.md) | 版本史、能力边界、已知未解决问题 |
+| [`docs/VERSIONS.md`](docs/VERSIONS.md) | 当前版本对应关系、能力边界、未解决项（完整版本史见 §七） |
 
 `packaging/` 下有一份真实可用的 `manifest` 和参数化打包脚本 `pack.sh`。
 
