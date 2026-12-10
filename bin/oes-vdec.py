@@ -33,8 +33,8 @@ import argparse
 import errno
 
 # ---------------------------------------------------------------- 常量
-V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 9
-V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 10
+V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9   # linux/videodev2.h: CAPTURE=9
+V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE = 10   #                      OUTPUT=10
 V4L2_MEMORY_MMAP = 1
 V4L2_FIELD_NONE = 1
 V4L2_EVENT_SOURCE_CHANGE = 5
@@ -103,14 +103,18 @@ class V4L2PlanePixFormat(ct.Structure):
                 ("reserved", ct.c_uint16 * 6)]
 
 class V4L2PixFormatMplane(ct.Structure):
+    # 严格按 linux/videodev2.h 的 struct v4l2_pix_format_mplane 排列：
+    # plane_fmt[8] 紧跟 colorspace（偏移 20），num_planes 等 u8 尾部字段在偏移 180。
+    # 旧定义把 num_planes 插在 colorspace 后、plane_fmt 挪到偏移 28，
+    # sizeof 变成 212（内核 200）→ IO_S_FMT=0xC0D85605（内核 0xC0CC5605）→ 真机 ENOTTY。
     _fields_ = [("width", ct.c_uint32), ("height", ct.c_uint32),
                 ("pixelformat", ct.c_uint32), ("field", ct.c_uint32),
-                ("colorspace", ct.c_uint32), ("num_planes", ct.c_uint8),
-                ("flags", ct.c_uint8), ("ycbcr_enc", ct.c_uint8),
-                ("quantization", ct.c_uint8), ("xfer_func", ct.c_uint8),
+                ("colorspace", ct.c_uint32),
                 ("plane_fmt", V4L2PlanePixFormat * VIDEO_MAX_PLANES),
-                ("qp", ct.c_uint8), ("sequence", ct.c_uint8),
-                ("reserved2", ct.c_uint8 * 22)]
+                ("num_planes", ct.c_uint8), ("flags", ct.c_uint8),
+                ("ycbcr_enc", ct.c_uint8), ("quantization", ct.c_uint8),
+                ("xfer_func", ct.c_uint8), ("reserved", ct.c_uint8 * 7),
+                ("_amlogic_pad", ct.c_uint8 * 12)]  # 内核实际 208（strace 0xc0d05605）
 
 class V4L2PixFormat(ct.Structure):
     _fields_ = [("width", ct.c_uint32), ("height", ct.c_uint32),
@@ -193,7 +197,10 @@ IO_STREAMON  = IOW(_V, 18, 4)
 IO_STREAMOFF = IOW(_V, 19, 4)
 IO_SUBSCRIBE = IOW(_V, 90, ct.sizeof(V4L2EventSubscription))
 IO_DQEVENT   = IOC(_IOC_READ, _V, 89, ct.sizeof(V4L2Event))  # 64 位 v4l2_event=136(0x88)
-IO_S_PARM = IOWR(_V, 27, ct.sizeof(V4L2StreamParm))
+# VIDIOC_G_PARM=21 / VIDIOC_S_PARM=22（linux/videodev2.h）。
+# 旧值 27 是错的 → 真机 ENOTTY；strace C 工具实测 0xc0cc5616/0xc0cc5615。
+IO_G_PARM = IOWR(_V, 21, ct.sizeof(V4L2StreamParm))
+IO_S_PARM = IOWR(_V, 22, ct.sizeof(V4L2StreamParm))
 IO_ENUM_FMT = IOWR(_V, 2, ct.sizeof(V4L2FmtDesc))
 
 # ---------------------------------------------------------------- libc
@@ -719,9 +726,15 @@ class V4L2Decoder:
             self._set_parm()
             # ★ MJPEG 的 CAP STREAMON -EINVAL 根因：sizeimage=0 驱动无法分配 CAP 缓冲。
             #   显式给 WxHx3/2（32 对齐），对所有格式都安全。
-            self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
-                          self.width, self.height, self.cap_planes,
-                          cap_sizeimage(self.width, self.height))
+            cf = self._set_fmt(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc('N','M','1','2'),
+                               self.width, self.height, self.cap_planes,
+                               cap_sizeimage(self.width, self.height))
+            # 驱动会把 coded 尺寸改为对齐值（如 3840x2160 → 2048x1088）；
+            # 后续 G_FMT/REQBUFS 必须沿用驱动回报的尺寸，否则 -EINVAL。
+            _cmp = cf.fmt.pix_mp
+            if _cmp.width and _cmp.height and (_cmp.width, _cmp.height) != (self.width, self.height):
+                self.log("[cap] 驱动回报 coded %dx%d（请求 %dx%d）" % (
+                    _cmp.width, _cmp.height, self.width, self.height))
             nout, self.obuf = self._reqbufs(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 8, self.out_planes)
             self.log("[in] %s %d 帧，OUTPUT buf=%d，priming=%d" % (
                 self.fmt, len(frames_in), nout, priming))
@@ -852,10 +865,24 @@ def selftest():
     check(nr(IO_STREAMON) == 18 and dr(IO_STREAMON) == 1, "STREAMON nr=18 W")
     check(nr(IO_QUERYBUF) == 9 and dr(IO_QUERYBUF) == 3, "QUERYBUF nr=9 RW")
     check(IO_DQEVENT == 0x80885659, "DQEVENT=0x%08x (期望 0x80885659, v4l2_event=136)" % IO_DQEVENT)
+    check(IO_S_FMT == 0xC0D05605, "S_FMT=0x%08x (Amlogic 6.18 实测 0xC0D05605, size=208)" % IO_S_FMT)
+    check(IO_G_FMT == 0xC0D05604, "G_FMT=0x%08x (Amlogic 6.18 实测 0xC0D05604)" % IO_G_FMT)
+
+    print("== 3b. V4L2 ABI 对齐（真机 ENOTTY 根因，本地静态断言）==")
+    check(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE == 9 and V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE == 10,
+          "buf type CAPTURE=9 / OUTPUT=10（旧版写反，压缩流喂到 raw 端 → ENOTTY）")
+    check(getattr(V4L2PixFormatMplane, "plane_fmt").offset == 20,
+          "plane_fmt offset=%d (内核 20)" % getattr(V4L2PixFormatMplane, "plane_fmt").offset)
+    check(getattr(V4L2PixFormatMplane, "num_planes").offset == 180,
+          "num_planes offset=%d (内核 180)" % getattr(V4L2PixFormatMplane, "num_planes").offset)
+    check(getattr(V4L2Format, "fmt").offset == 4,
+          "v4l2_format.fmt offset=%d (内核 4)" % getattr(V4L2Format, "fmt").offset)
+    check(ct.sizeof(V4L2PlanePixFormat) == 20, "v4l2_plane_pix_format sizeof=%d (内核 20)" % ct.sizeof(V4L2PlanePixFormat))
 
     print("== 4. 结构体尺寸（固定 64 位布局，与 arm64 LP64 一致）==")
     check(ct.sizeof(V4L2Buffer) == 96, "v4l2_buffer sizeof=%d (6.18=96, 老内核=88)" % ct.sizeof(V4L2Buffer))
-    check(ct.sizeof(V4L2Format) == 216, "v4l2_format sizeof=%d (期望 216)" % ct.sizeof(V4L2Format))
+    check(ct.sizeof(V4L2PixFormatMplane) == 204, "v4l2_pix_format_mplane sizeof=%d (Amlogic 204)" % ct.sizeof(V4L2PixFormatMplane))
+    check(ct.sizeof(V4L2Format) == 208, "v4l2_format sizeof=%d (Amlogic 208)" % ct.sizeof(V4L2Format))
     check(ct.sizeof(V4L2Plane) == 64, "v4l2_plane sizeof=%d (期望 64)" % ct.sizeof(V4L2Plane))
     check(ct.sizeof(V4L2RequestBuffers) == 20, "v4l2_requestbuffers sizeof=%d (含 reserved[2]=20)" % ct.sizeof(V4L2RequestBuffers))
     check(ct.sizeof(V4L2Timeval) == 16, "v4l2_timeval sizeof=%d (期望 16)" % ct.sizeof(V4L2Timeval))
