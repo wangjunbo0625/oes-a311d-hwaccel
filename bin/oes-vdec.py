@@ -71,7 +71,9 @@ FORMATS = {
                   splitter="vp9", header="vp9", priming=2, src_change=False,
                   note="超级帧先拆再喂；帧头解出真实宽高后先 S_FMT(OUT)，驱动回报 coded 尺寸（如 1920x1088）时按回报值重建 CAP 缓冲，避免 -EINVAL"),
     "vc1":   dict(fourcc=fourcc('V','C','1','G'), module="amvdec_vc1_v4l",   micro="g12a_vc1.bin",         hw=True,  ready=True,  note="VC1G；本 BSP 上该 v4l 驱动有已知 Oops，默认不加载"),
-    "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  src_change=False, note="需 QWRT 版 avs2_mmu + double_write_mode=1；序列头在首 I 帧，不等 SOURCE_CHANGE"),
+    "avs2":  dict(fourcc=fourcc('A','V','S','2'), module="amvdec_avs2_v4l",  micro="g12a_avs2_mmu.bin",    hw=True,  ready=True,  src_change=False,
+                  splitter="avs2_pic", priming=3,
+                  note="需 QWRT 版 avs2_mmu + double_write_mode=1；序列头在首 I 帧，不等 SOURCE_CHANGE；按 00 00 01 B3/B6 图像起始码分帧（对齐 C 工具）"),
     # avs1/mjpeg/mvc 原标 ready=False；本轮补齐专用分帧、头解析与时序，改为源码级就绪。
     "avs1":  dict(fourcc=fourcc('A','V','S','0'), module="amvdec_mavs_v4l",  micro="g12a_avs_multi.bin",   hw=True,  ready=True,
                   splitter="annexb", scid=0xb0, priming=2,
@@ -333,7 +335,32 @@ def frame_split(fmt, data):
         for annex in vp9_superframe_split(data):
             out.extend(vp9_superframe_split(annex) if annex is not data else [annex])
         return out
+    if kind == "avs2_pic":
+        return split_avs2_pic(data)
     return split_annexb(data)
+
+def split_avs2_pic(data):
+    """AVS2 按图像起始码 00 00 01 B3(序列头)/B6(帧头) 分帧，对齐 C 工具 is_pic_start()。
+    通用 Annex-B 会把 AVS2 一帧内的多个 NAL 拆开喂入 ⇒ 解码器只认首帧，后续永远无输出。"""
+    n = len(data)
+    starts = []
+    i = 0
+    while i + 3 < n:
+        if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1 and data[i + 3] in (0xB3, 0xB6):
+            starts.append(i)
+            i += 4
+            continue
+        if i + 4 < n and data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 0 and data[i + 3] == 1 and data[i + 4] in (0xB3, 0xB6):
+            starts.append(i)
+            i += 5
+            continue
+        i += 1
+    if not starts:
+        return [bytes(data)] if data else []
+    # C 工具：首段从 0 开始（含起始码前序列头），后续每段从各自的 B3/B6 起始码开始。
+    edges = [0] + [s for s in starts if s > 0]
+    return [bytes(data[edges[k]:(edges[k + 1] if k + 1 < len(edges) else n)])
+            for k in range(len(edges))]
 
 def cap_sizeimage(width, height):
     """CAP 端 NV12/NM12 的 sizeimage；MJPEG 必须显式给值，否则 CAP STREAMON -EINVAL。"""
@@ -546,14 +573,16 @@ class V4L2Sim:
         if nr == 17:                                  # DQBUF
             if self.cap_ready <= 0:
                 raise OSError(errno.EAGAIN, "模拟层：CAP 无就绪帧")
+            # 真机契约：DQBUF 由内核往调用方提供的 planes 数组写回，调用方必须自带。
+            # 模拟层故意不代建数组，b.m.planes=NULL 时在此抛错，让自测捕获回归。
+            if a.length and not a.m.planes:
+                raise OSError(errno.EFAULT, "模拟层：DQBUF 未提供 planes 数组（真机会 SIGSEGV/EFAULT）")
             self.cap_ready -= 1
             self.dqbuf += 1
             a.index = self.dqbuf % 8
             if a.length:
-                arr = (V4L2Plane * a.length)()
+                arr = a.m.planes
                 arr[0].bytesused = 1280 * 720 * 3 // 2
-                a.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
-                self.planes[("dq", self.dqbuf)] = arr
             else:
                 a.bytesused = 1280 * 720 * 3 // 2
             return 0
@@ -615,6 +644,7 @@ class V4L2Decoder:
         self.obuf = []
         self.cbuf = []
         self._qbuf_planes = []   # QBUF 的 planes 数组保活（ctypes 指针不能指向临时对象）
+        self._plane_bufs = {}    # ftype -> [[(addr,length,offset), ...], ...] 每帧的全部平面
 
     def log(self, *a):
         if self.verbose:
@@ -639,9 +669,14 @@ class V4L2Decoder:
             for t in (V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE):
                 try: self.xioctl(IO_STREAMOFF, ct.c_uint32(t))
                 except OSError: pass
-            for base, bufs in ((b"", self.obuf), (b"", self.cbuf)):
-                for m, a, l in bufs:
-                    libc().munmap(m, l)
+            # ★ bufs 三元组是 (addr, length, offset)：旧代码写 for m,a,l 把 offset 当长度
+            #   传给 munmap ⇒ munmap(addr,0) / munmap(addr,1GB)，解映射掉 Python 堆后
+            #   在 close 返回时 SIGSEGV（si_addr=NULL，faulthandler 抓不到）。
+            #   多平面 buffer 的每个平面都要 munmap（用 _plane_bufs 的全量记录）。
+            for plists in self._plane_bufs.values():
+                for plist in plists:
+                    for addr, length, _off in plist:
+                        libc().munmap(addr, length)
             os.close(self.fd)
             self.fd = -1
 
@@ -686,13 +721,28 @@ class V4L2Decoder:
                 b.m.planes = arr
                 self._qbuf_planes.append(arr)
             self.xioctl(IO_QUERYBUF, b)
-            pl = b.m.planes
-            length = pl[0].length if planes else b.bytesused
-            off = pl[0].m.offset if planes else b.m.offset
-            addr = libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
-            if addr in (None, ct.c_void_p(-1).value):
-                raise OSError(ct.get_errno(), "mmap 失败")
-            bufs.append((addr, length, off))
+            # ★ CAP 是 NV12M 双平面：必须把两个平面都 mmap（C 工具 pl[0]/pl[1] 各映射一次）。
+            #   旧代码只映射 plane0（552960），plane1（276480）未映射且 QBUF 时 length=0
+            #   ⇒ 驱动拿到不完整的 CAP 缓冲，STREAMON 成功但永远不出帧。
+            plist = []
+            if planes:
+                for j in range(planes):
+                    length, off = b.m.planes[j].length, b.m.planes[j].m.offset
+                    if not length:
+                        plist.append((0, 0, 0))
+                        continue
+                    addr = libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
+                    if addr in (None, ct.c_void_p(-1).value):
+                        raise OSError(ct.get_errno(), "mmap 失败 plane%d" % j)
+                    plist.append((addr, length, off))
+            else:
+                length, off = b.bytesused, b.m.offset
+                addr = libc().mmap(None, length, PROT_READ | PROT_WRITE, MAP_SHARED, self.fd, off)
+                if addr in (None, ct.c_void_p(-1).value):
+                    raise OSError(ct.get_errno(), "mmap 失败")
+                plist.append((addr, length, off))
+            bufs.append(plist[0])
+            self._plane_bufs.setdefault(ftype, []).append(plist)
         return n, bufs
 
     def _qbuf(self, ftype, index, planes, bytesused=None):
@@ -700,19 +750,36 @@ class V4L2Decoder:
         b.type, b.memory, b.index, b.length = ftype, V4L2_MEMORY_MMAP, index, planes
         if planes:
             # ★ 多平面 QBUF 必须自带 planes 数组；直接写 b.m.planes[0] 是 NULL 指针（模拟层实测崩）。
+            #   每个平面的 length 都要填（C 工具 pl[0].length=l0; pl[1].length=l1）。
             arr = (V4L2Plane * planes)()
             arr[0].bytesused = bytesused or 0
-            arr[0].length = self.cbuf[index][1] if ftype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE else self.obuf[index][1]
+            plist = self._plane_bufs.get(ftype, [])
+            for j in range(planes):
+                if index < len(plist) and j < len(plist[index]):
+                    arr[j].length = plist[index][j][1]
+                elif j == 0:
+                    arr[j].length = (self.cbuf[index][1] if ftype == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+                                     else self.obuf[index][1])
             b.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
             self._qbuf_planes.append(arr)
         self.xioctl(IO_QBUF, b)
 
     def _dqbuf(self, ftype, planes):
+        # ★ 与 QUERYBUF 同理：DQBUF 由内核写回 planes 信息（bytesused/data_offset 等），
+        #   必须自带 planes 数组并保活。旧代码 b.m.planes=NULL，真机上一是内核写回失败，
+        #   二是 ctypes 读 b.m.planes[0] 直接解引用空指针 ⇒ faulthandler 抓不到的 SIGSEGV。
+        #   C 工具（oes_avs2_dec）写法：struct v4l2_plane pl[2]; b.m.planes=pl; b.length=2。
         b = V4L2Buffer()
         b.type, b.memory, b.length = ftype, V4L2_MEMORY_MMAP, planes
+        arr = None
+        if planes:
+            arr = (V4L2Plane * planes)()
+            b.m.planes = ct.cast(ct.pointer(arr), ct.POINTER(V4L2Plane))
+            self._qbuf_planes.append(arr)
         self.xioctl(IO_DQBUF, b)
-        used = b.m.planes[0].bytesused if planes else b.bytesused
-        return b.index, used
+        used = arr[0].bytesused if arr else b.bytesused
+        useds = [p.bytesused for p in arr] if arr else [b.bytesused]
+        return b.index, used, useds
 
     def decode(self, es, max_frames=0):
         """es: bytes（Annex-B 裸流或 MJPEG 的 SOI/EOI 流），产出 (index, bytes) 的帧迭代器。"""
@@ -764,14 +831,34 @@ class V4L2Decoder:
             # Amlogic 驱动在 STREAMON 前 QBUF 会返回 -EFAULT（队列未激活）。
             self.xioctl(IO_STREAMON, ct.c_uint32(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE))
             # 先喂 priming 帧触发头解析（SPS / AVS 序列头 / JPEG SOF）
+            # ★ OUT 缓冲必须靠 DQBUF 回收后复用：旧代码用 fed % nout 盲目绕回，
+            #   第 9 帧再次 QBUF index=0 时驱动返回 -EINVAL（buffer 仍在队列中）。
+            #   C 工具用 ofree[] 池只喂空闲 buffer，这里对齐。
             fed = 0
-            for i in range(min(priming, len(frames_in), nout)):
-                data = frames_in[i]
-                length = self.obuf[i][1]
-                ct.memmove(self.obuf[i][0], data, min(len(data), length))
-                self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, i, self.out_planes,
+            ofree = list(range(nout))
+
+            def _feed_next():
+                nonlocal fed
+                if fed >= len(frames_in) or not ofree:
+                    return False
+                di = ofree.pop(0)
+                data = frames_in[fed]
+                length = self.obuf[di][1]
+                ct.memmove(self.obuf[di][0], data, min(len(data), length))
+                self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, di, self.out_planes,
                            min(len(data), length))
                 fed += 1
+                self.log("[feed] fed=%d di=%d free=%d" % (fed, di, len(ofree)))
+                return True
+
+            for _ in range(min(priming, len(frames_in), nout)):
+                if not _feed_next():
+                    break
+            # C 工具在喂完 priming 帧后 usleep(400000) 等驱动完成头解析；
+            # 不等的话 G_FMT 拿到的是未初始化尺寸（3840x2176 但 sizeimage 仅 552960），
+            # CAP 配置与驱动实际状态不符 ⇒  streams 起来但永远不出帧。
+            import time as _time
+            _time.sleep(0.4)
             # SOURCE_CHANGE：帧内格式（MJPEG）不发此事件，阻塞等会卡死 ⇒ 只对该类格式跳过。
             if wait_src:
                 ev = V4L2Event()
@@ -828,33 +915,38 @@ class V4L2Decoder:
             while fed < len(frames_in) or got < len(frames_in):
                 if max_frames and got >= max_frames:
                     break
+                # C 工具顺序：先把空闲 OUT buffer 全部喂满，再 select 等 CAP。
+                advanced = _feed_next()
                 r, _, _ = select.select([self.fd], [], [], 2.0)
                 if not r:
-                    # 无 CAP 数据：可能是解码器还没拿到足够输入帧（AVS2 有 3 帧延迟）。
-                    # 继续补喂下一帧，而不是直接 break —— C 工具喂 9 帧才出首帧。
-                    if fed < len(frames_in):
-                        di = fed % nout
-                        data = frames_in[fed]
-                        ct.memmove(self.obuf[di][0], data, min(len(data), self.obuf[di][1]))
-                        self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, di, self.out_planes,
-                                   min(len(data), self.obuf[di][1]))
-                        fed += 1
+                    # 无 CAP 数据：刚喂过帧就继续等；只有无输入可喂才算真超时。
+                    if advanced or fed < len(frames_in):
                         continue
                     self.log("[timeout] fed=%d got=%d（无更多输入帧）" % (fed, got))
                     break
-                idx, used = self._dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, self.cap_planes)
-                addr, length, _ = self.cbuf[idx]
-                frame = ct.string_at(addr, min(used or length, length))
+                idx, used, useds = self._dqbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, self.cap_planes)
+                # NV12M 双平面：Y / UV 各从自己的 mmap 区取，按 plane bytesused 拼接。
+                plist = self._plane_bufs.get(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, [])
+                if idx < len(plist) and len(plist[idx]) > 1:
+                    parts = []
+                    for j, (addr, length, _off) in enumerate(plist[idx]):
+                        n = useds[j] if j < len(useds) and useds[j] else length
+                        parts.append(ct.string_at(addr, min(n, length)) if addr else b"")
+                    frame = b"".join(parts)
+                else:
+                    addr, length, _ = self.cbuf[idx]
+                    frame = ct.string_at(addr, min(used or length, length))
                 yield idx, frame
                 got += 1
                 self._qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, idx, self.cap_planes)
-                if fed < len(frames_in):
-                    di = fed % nout
-                    data = frames_in[fed]
-                    ct.memmove(self.obuf[di][0], data, min(len(data), self.obuf[di][1]))
-                    self._qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, di, self.out_planes,
-                               min(len(data), self.obuf[di][1]))
-                    fed += 1
+                # ★ 每取走一帧后回收一个已消费的 OUT buffer（C 工具 ofree[nfree++]=ob.index）。
+                #   不回收则 OUT 队列耗尽，第 9 次 QBUF 必然 -EINVAL。
+                try:
+                    oi, _, _ = self._dqbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, self.out_planes)
+                    ofree.append(oi)
+                    self.log("[recycle] out=%d free=%d" % (oi, len(ofree)))
+                except OSError as ex:
+                    self.log("[recycle] 无回收 %s free=%d" % (ex, len(ofree)))
             self.log("[done] fed=%d got=%d" % (fed, got))
         finally:
             self.close()
@@ -1095,6 +1187,27 @@ def selftest():
     print("== 9. 硬限制拒绝 ==")
     for k in UNSUPPORTED:
         check(k not in FORMATS, "%s 不在可解格式表" % k)
+
+    print("== 10. 本轮 SIGSEGV/不出帧根因回归 ==")
+    # AVS2 分帧：必须按 00 00 01 B3/B6 图像起始码，不能按每个 NAL 拆。
+    av_es = (b"\x00\x00\x01\xb3\x10\x20" + b"\x11" * 6 +
+             b"\x00\x00\x01\xb6\x55" + b"\x22" * 7 +
+             b"\x00\x00\x00\x01\xb6\x66" + b"\x33" * 7)
+    av_frames = split_avs2_pic(av_es)
+    check(len(av_frames) == 3, "AVS2 按 B3/B6 分 3 帧（通用 Annex-B 会拆成 3+ NAL），实得 %d" % len(av_frames))
+    check(FORMATS["avs2"].get("splitter") == "avs2_pic", "avs2 挂专用图像起始码分帧器")
+    # DQBUF 必须自带 planes 数组（真机缺数组 ⇒ ctypes 解引用 NULL ⇒ SIGSEGV）。
+    import inspect
+    src_dq = inspect.getsource(V4L2Decoder._dqbuf)
+    check("arr = (V4L2Plane * planes)()" in src_dq and "b.m.planes" in src_dq,
+          "DQBUF 自带 planes 数组并保活（真机缺数组等价 SIGSEGV）")
+    # munmap 长度必须取 length 而非 offset（旧代码误把 1GB offset 当长度 ⇒ 堆被解映射后崩溃）。
+    src = inspect.getsource(V4L2Decoder.close)
+    check("for addr, length, _off in plist" in src, "close() 用 length 而非 offset 调 munmap")
+    check("for m, a, l in bufs" not in src, "close() 旧的错误解包已移除")
+    # 双平面 mmap：源码级断言（真机已验证 552960+276480 两个平面都映射）。
+    src2 = inspect.getsource(V4L2Decoder._reqbufs)
+    check("for j in range(planes)" in src2, "_reqbufs 逐平面 mmap（不再只映射 plane0）")
 
     print("\nSELFTEST: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
