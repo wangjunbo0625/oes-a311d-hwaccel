@@ -9,7 +9,7 @@ NPU 推理与 GPU 状态面板。全部为 native aarch64 实现，不依赖厂�
 > 包含内核模块源码、galcore 驱动补丁、V4L2 编码前端、守护进程、前端注入脚本与验证探针。
 > 目标平台是 fnOS 1.2.x（Debian 12 底座，内核 6.18.18.c1151 / c1191 / c1278）。
 
-> **最新版本：v6.3.3（2026-12-10）** — `OES∕P-hwaccel.v6.3.3.fpk`。
+> **最新版本：v6.3.4（2026-12-12）** — `OES∕P-hwaccel.v6.3.3.fpk`。
 > 本版首次把已端到端验证的 `bin/oes-vdec.py` 纳入安装包，安装后位于
 > `/usr/local/oes-hwaccel/bin/oes-vdec.py`。文件大小与 MD5 见
 > [Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest)。
@@ -105,10 +105,12 @@ QWRT 是一个 U 盘 Live 的 OpenWrt 定制固件（内核 6.18.51，A311D 专�
 | **原厂 Mali OpenCL / Vulkan** | ✅ **OpenCL 实机打通；Vulkan 仍不通** | 系统栈确实坏（`rusticl.icd` 指向不存在的 `libRusticlOpenCL.so.1`，`clinfo` 0 平台；Vulkan/GLES 只剩 llvmpipe，`GL_RENDERER=llvmpipe`、`software_render=yes`）。但用 g12b 专用 `libMali.so` 作 ICD 加载后 **Mali-G52 r0p0 / OpenCL 3.0 可用**，走 `/dev/mali0` 的 kbase，**不需要 `/dev/dri`**。工具 `bin/oes-gpu-ocl.sh`（install/probe/bench）。Vulkan 需 ARM 的 Vulkan ICD 入口，尚未打通 |
 | **JPEG 编码用户态入口** | ❌ **实机确认不可用** | `jpegenc.ko` 已加载（refcount 0）但**没有 `/dev/jpegenc`、`/proc/devices` 无 jpeg major、DT 无 jpeg 节点、platform driver 零设备绑定**。根因：`init_jpegenc_device()` 在 probe 里调用，DT 无节点 ⇒ probe 永不触发 ⇒ `register_chrdev` 从不执行。要启用必须 DTB 注入 jpeg 节点（headless NAS 价值低）。`bin/oes-jpegenc.py` 保留为协议实现参考与 `--probe` 探测 |
 | **HDR10+ / CUVA 元数据解析** | ✅ **实机往返验证** | QWRT 有 `aml_bind_hdr10p_buffer` / `config_cuva_buf` 内核通路；`bin/oes-hdr-meta.py` 用户态 SEI 解析（ST 2094-40 + HDR Vivid T.35）已在设备上验证：真实 x265 流正确报空、生成的 HDR10+ 样例正确解出 `application_id=4` / `target_max_lum_12bit=1028` |
-| **GE2D 2D 加速 / 硬件 DW 降采样** | ➖ 双方都没有 | 飞牛 DTB 无 ge2d 节点不 probe；QWRT 也没这个 `.ko` |
+| **GE2D 2D 加速 / 硬件 DW 降采样** | ✅ DTB 注入后实机可用 | vendor `ge2d.ko` 上机实测：640×480 1:1 1.44ms/1710MB/s、1080p 1:1 9.2ms/1803MB/s、1080p→540p 8.65ms/1198MB/s、4K→1080p 34.4ms/1205MB/s。1:1 仍输 CPU memcpy 2.3 倍，缩放与 CPU NEON 同量级。 |
+| **RealVideo (RV8/RV9) V4L2 格式接入** | 🟡 源码级就绪 | `vdec_real_if.c` 已写（仿 `vdec_mpeg4_if.c`，~470 行），RV30/RV40 已注册进 V4L2 格式表（枚举实测 15 种格式）。端到端解码未通：5.15 源码编的模块与 6.18 内核结构体布局不兼容（BTF 实证 `struct vdec_s` 146KB/150 成员），需厂商 6.18 源码才能根治。 |
 
-> **上机验证（2026-12-09，设备 OES / fnOS 6.3.0 / 6.18.18.c1278-trim）**：
-> 上一版三个 📦 项已全部上机验证 —— **多路编码与 HDR 元数据两项实机可用**（见上行实测数据），
+> **上机验证（2026-12-12，设备 OES / fnOS 1.2.1202 / 6.18.18.c1278-trim）**：
+> **GE2D 2D 加速实机可用**（DTB 注入后 vendor `ge2d.ko` probe 成功，性能见上行）；
+> **RealVideo 格式枚举就绪**（RV30/RV40 注册进 V4L2，15 种格式实测），端到端解码待厂商 6.18 源码；
 > **JPEG 编码实机确认不可用**（DT 无节点，probe 不触发，非软件能补）。
 > 两项"本地无解"也重新验证：**Mali OpenCL 已打通**（关键是用同芯片 `libMali.so` 作 ICD，不依赖系统图形栈），
 > **4K50 已实测**：真实 4K50 HDR 片源解码 **78 fps**（1.57×，CPU 42%），解码不是瓶颈；
@@ -665,13 +667,14 @@ ffprobe /tmp/t.hevc
 
 ## 七、版本历史
 
-> **共计 109 个交付版本**（2026-09-29 → 2026-12-10）。按代际折叠，默认展开最新一代；每个版本一行，完整的技术细节在对应 release / 交付说明里。
+> **共计 110 个交付版本**（2026-09-29 → 2026-12-12）。按代际折叠，默认展开最新一代；每个版本一行，完整的技术细节在对应 release / 交付说明里。
 
 <details open>
 <summary><b>六代 · v6.0.0 – v6.3.3</b>（2026-11-28 ~ 12-10，28 个版本）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包交付</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.3.4** | 12-12 | GE2D 2D 加速实机验证（vendor ge2d.ko 性能实测）纳入 README；RealVideo V4L2 格式接入源码 `vdec_real_if.c` 随包交付（RV30/RV40 枚举就绪，解码待厂商 6.18 源码） |
 | **v6.3.3** | 12-10 | 将已修复的 `oes-vdec.py` 正式纳入 fpk；安装后即可使用，包内 README 与发布口径一致 |
 | **v6.3.2** | 12-10 | 4K50 与全格式实测口径纠正；Python 解码器 ABI 与端到端修复（当时未纳入 fpk） |
 | **v6.3.1** | 12-09 | GPU OpenCL 安装即生效 + 应用入口/面板四项完善（socket 就绪等待、VERSION 权威源、检查更新容错、报告落盘） |
