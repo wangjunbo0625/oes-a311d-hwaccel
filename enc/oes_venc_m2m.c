@@ -13,6 +13,9 @@
  * mmap 拿到同一批页（remap_vmalloc_range），与 ffmpeg 侧属性天然一致。
  */
 #include <linux/module.h>
+/* ★ v5.0.1：dma_buf_put 在 DMA_BUF 命名空间（EXPORT_SYMBOL_NS），
+ *   引用计数配对需要导入（modpost 强制）。 */
+MODULE_IMPORT_NS("DMA_BUF");
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -40,6 +43,8 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/videobuf2-vmalloc.h>
+#include <linux/dma-buf.h>
+#include <linux/iosys-map.h>
 
 #include "venc_abi.h"
 #include "oes_venc_m2m.h"
@@ -532,6 +537,17 @@ static int oes_venc_try_fmt(struct file *file, void *priv, struct v4l2_format *f
 	if (!fmt)
 		return -EINVAL;
 
+	/* ★ 2026-12-23：OUTPUT 单平面 NV12 升级为两平面 NV12M。
+	 *   mediasrv G12B 路径把缩放后的 NV12 以 Y/UV 两个 dma-buf（DMABUF）送入；
+	 *   ffmpeg v4l2m2m 在单平面 NV12 会话只报第 1 个 dmabuf（1228800），
+	 *   vb2 __prepare_dmabuf 要求 >=1843200 ⇒ QBUF EINVAL。
+	 *   驱动报 NM12（2 平面 1228800+614400）后 ffmpeg 按两平面传两个 dma-buf。 */
+	if (V4L2_TYPE_IS_OUTPUT(f->type) && fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		const struct oes_venc_fmt *nf = oes_venc_find_fmt(V4L2_PIX_FMT_NV12M);
+		if (nf)
+			fmt = nf;
+	}
+
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
 		p->width  = clamp_t(u32, p->width, 32, 4096);
 		p->height = clamp_t(u32, p->height, 32, 2304);
@@ -705,6 +721,9 @@ static void oes_venc_buf_queue(struct vb2_buffer *vb)
 	struct oes_venc_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 
 	ctx->frames_queued++;
+	oes_dbg(1, "buf_queue type=%u memory=%u nplanes=%u idx=%u\n",
+		vb->vb2_queue->type, vb->vb2_queue->memory,
+		vb->num_planes, vb->index);
 
 	/*
 	 * ★★★ v4.3.0：sequence 必须在 buf_queue（投递）时就定死。
@@ -1112,6 +1131,7 @@ static void oes_venc_device_run(void *priv)
 	unsigned long flags;
 	unsigned int used;
 
+	oes_dbg(1, "device_run enter ctx=%u\n", ctx->id);
 	src = v4l2_m2m_next_src_buf(ctx->m2m_ctx);
 	dst = v4l2_m2m_next_dst_buf(ctx->m2m_ctx);
 	if (!src || !dst) {
@@ -1504,6 +1524,43 @@ static unsigned int oes_venc_count_bufs(struct vb2_queue *q)
 	return n;
 }
 
+/*
+ * ★★★ v5.0.0（2026-12-23）：DMABUF 平面 mmap 支持 ★★★
+ *
+ *   【背景】mediasrv G12B 零拷贝链路（Vulkan scale 输出经 dma-heap 分配
+ *   Y/UV 两个 dmabuf，ffmpeg 以 V4L2_MEMORY_DMABUF QBUF 提交给编码器）。
+ *   vb2_vmalloc 队列对 DMABUF 平面 vb2_plane_vaddr() 返回 NULL，
+ *   旧 oesv_mmap 直接 -EINVAL ⇒ 守护进程读不到输入帧 ⇒ 码流长度 0。
+ *
+ *   【修法】DMABUF 平面走 dma_buf_vmap() 拿 CPU 虚拟地址（CMA dma-heap
+ *   的 vmap 实现走 vmalloc 空间，remap_vmalloc_range 可用），vma close
+ *   时 dma_buf_vunmap 释放。
+ */
+/* ★ v5.0.1：dmabuf 引用计数。get_dma_buf 是 dma-buf.h 的 static inline
+ *   （refcount_inc），dma_buf_put 是导出符号。我们的 vma 持有期间 dmabuf
+ *   对象必须存活，否则 vma close 裸解引用已 free 对象 ⇒ pc=0x0
+ *   （2026-12-23 长稳测试 Oops #1 根因）。mmap 时 get，vma close 时 put。 */
+
+struct oesv_dmabuf_map {
+	struct dma_buf *dmabuf;
+	struct iosys_map map;
+};
+
+static void oesv_dmabuf_vma_close(struct vm_area_struct *vma)
+{
+	struct oesv_dmabuf_map *m = vma->vm_private_data;
+
+	if (m) {
+		m->dmabuf->ops->vunmap(m->dmabuf, &m->map);
+		dma_buf_put(m->dmabuf);
+		kfree(m);
+	}
+}
+
+static const struct vm_operations_struct oesv_dmabuf_vm_ops = {
+	.close = oesv_dmabuf_vma_close,
+};
+
 static int oesv_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct oes_venc_dev *dev = file->private_data;
@@ -1528,12 +1585,74 @@ static int oesv_mmap(struct file *file, struct vm_area_struct *vma)
 		mutex_unlock(&dev->dev_mutex);
 		return -ENOENT;
 	}
-	vaddr = vb2_plane_vaddr(vb, plane);
+	/* ★ v5.0.1：DMABUF 队列绝不可调 vb2_plane_vaddr——它会触发
+	 *   vb2_vmalloc_map_dmabuf 缓存 vb2 自己的 vmap，队列释放时
+	 *   vb2_vmalloc_unmap_dmabuf 二次 vunmap ⇒ dma-buf.c BUG
+	 *   （2026-12-23 长稳测试 Oops #2 根因）。DMABUF 平面 vaddr
+	 *   在下方分支自行 vmap，与 vb2 缓存无关。 */
+	if (vb->vb2_queue->memory != V4L2_MEMORY_DMABUF)
+		vaddr = vb2_plane_vaddr(vb, plane);
 	size = vb2_plane_size(vb, plane);
+	oes_dbg(1, "mmap in: ctx=%u dir=%u idx=%u plane=%u vaddr=%p size=%lu memory=%u dbuf=%p\n",
+		ctx_id, dir, index, plane, vaddr, size,
+		vb->vb2_queue->memory, vb->planes[plane].dbuf);
 	mutex_unlock(&dev->dev_mutex);
 
-	if (!vaddr)
-		return -EINVAL;
+	if (vb->vb2_queue->memory == V4L2_MEMORY_DMABUF) {
+		/* ★ v5.0.0：DMABUF 平面（mediasrv G12B 零拷贝路径）——
+		 *   6.18 的 dma_buf 在 vb2_plane.dbuf（cookie/mem_priv 是
+		 *   垃圾），vb2_plane_vaddr 也不可用，改走 dma_buf_vmap。 */
+		struct dma_buf *dmabuf = vb->planes[plane].dbuf;
+		struct oesv_dmabuf_map *m;
+
+		if (!dmabuf)
+			return -EINVAL;
+		if ((vma->vm_end - vma->vm_start) > PAGE_ALIGN(size))
+			return -EINVAL;
+		m = kzalloc(sizeof(*m), GFP_KERNEL);
+		if (!m)
+			return -ENOMEM;
+		m->dmabuf = dmabuf;
+		/* ★ 直接调 ops->vmap（dma_buf_vmap 的内部实现），绕开 modpost
+		 *   的 DMA_BUF 命名空间导入限制。 */
+		if (dmabuf->ops->vmap(dmabuf, &m->map) != 0) {
+			kfree(m);
+			return -EFAULT;
+		}
+		vaddr = m->map.vaddr;
+		if (!vaddr || m->map.is_iomem) {
+			dmabuf->ops->vunmap(dmabuf, &m->map);
+			kfree(m);
+			return -EFAULT;
+		}
+		/* vma 存活期间持有 dmabuf 引用（v5.0.1，见上方 extern 注释） */
+		get_dma_buf(dmabuf);
+		vma->vm_pgoff = 0;
+		vma->vm_ops = &oesv_dmabuf_vm_ops;
+		ret = remap_vmalloc_range(vma, vaddr, 0);
+		if (ret) {
+			/* vmap 地址不在 vmalloc 块首时 remap_vmalloc_range 会
+			 * 失败，回退 remap_pfn_range（vmalloc 空间页可转 pfn）。 */
+			ret = remap_pfn_range(vma, vma->vm_start,
+					      virt_to_pfn(vaddr),
+					      vma->vm_end - vma->vm_start,
+					      vma->vm_page_prot);
+			if (ret)
+				dmabuf->ops->vunmap(dmabuf, &m->map);
+		}
+		/* ★ vm_private_data 必须在映射成功后赋值：失败路径 vma 拆除
+		 *   会调 vm_ops->close，提前赋值会 use-after-free（v5.0.1）。 */
+		if (!ret) {
+			vma->vm_private_data = m;
+		} else {
+			dma_buf_put(m->dmabuf);
+			kfree(m);
+			return ret;
+		}
+		oes_dbg(2, "mmap dmabuf ctx=%u dir=%u idx=%u plane=%u size=%lu -> %d\n",
+			ctx_id, dir, index, plane, size, ret);
+		return 0;
+	}
 	if ((vma->vm_end - vma->vm_start) > PAGE_ALIGN(size))
 		return -EINVAL;
 
