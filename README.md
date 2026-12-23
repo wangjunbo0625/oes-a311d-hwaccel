@@ -23,7 +23,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，**用电脑网页版应用中心选「手动安装」**装（不要用手机 App，见下方红字）。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.3.7（2026-12-15）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.3.8（2026-12-23）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -182,14 +182,15 @@ ffprobe /tmp/t.hevc
 
 ## 版本
 
-113 个交付版本，2026-09-29 到 2026-12-15。按代折叠，默认展开最近一代。
+114 个交付版本，2026-09-29 到 2026-12-23。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.3.7</b>（2026-11-28 ~ 12-15）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.3.8</b>（2026-11-28 ~ 12-23）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
 | **v6.3.7** | 12-15 | 8bit 硬解注入层 v27：B帧检测（H.264 NAL slice_type + Exp-Golomb）→ 自动降级软解，默认开启不再撞 40s 超时；全通检测新增「飞牛应用适配」组（mediasrv gpu.enable / socket / LD_PRELOAD 链 / 影视·相册进程 / 相册 NPU） |
+| **v6.3.8** | 12-23 | G12B 零拷贝链路长稳加固：修复循环建/拆会话触发的两次内核 Oops（dmabuf vma close 空指针 + vb2 二次 vunmap），DMABUF mmap 引用计数加固；15 分钟 12 会话循环播放长稳全绿。注入层与 v6.3.7 合一（B帧智能降级默认开启），4K 编码边界实测修正：会话可开但吞吐约 12fps，无实用价值 |
 | **v6.3.6** | 12-15 | 影视转码 8bit H.264 原生硬解注入层随包（默认关闭，长片预热超时边界见「跑起来要注意」）；硬编重定向正式入包；关闭态回归验证通过 |
 | **v6.3.5** | 12-14 | vendor 解码模块自愈：安装时校验并还原被改坏的 `decoder_common.ko` / `amvdec_ports.ko` |
 | **v6.3.4** | 12-12 | GE2D 实机验证数据写进 README；RealVideo 接入源码随包 |
