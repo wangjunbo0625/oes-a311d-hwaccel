@@ -120,14 +120,14 @@ fpk 是 gzip tar，包含 `manifest`、`ICON*.PNG`、`cmd`、`config`、`app.tgz
 
 ## 目录
 
+仓库源码目录：
+
 ```
-enc/       编码核心：V4L2 m2m 前端、守护进程、Wave420L(HEVC) 编码、上电脚本
+enc/       编码核心：V4L2 m2m 驱动、守护进程、Wave420L(HEVC) 编码、上电脚本
 src/       用户态修复 .so 源码：avfix / vdec_fix / cachecopy / lut3d / hdr / tm / swdec_fallback
-           vdec_real_if.c（RealVideo 格式接口源码；芯片缺微码，无法实际解码）
+           hwdec_inject（B帧智能降级）、hwenc_redirect；vdec_real_if.c（RealVideo 接口源码，芯片缺微码）
 vpu/       VPU 模块加载脚本与系统服务
 npu/       NPU 人脸检测/识别（Python）+ JPEG 解码用户态
-gpu/       GPU 驱动与 faux sysfs 节点
-ocl/       GPU OpenCL（libMali ICD 配置）
 panel/     状态面板服务（unix socket + 检测 API）+ 前端注入脚本
 probes/    验证探针（VPU/NPU/GPU/编码能力）
 bin/       CLI：oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify
@@ -136,8 +136,11 @@ bin/       CLI：oes-hwaccel / oesnpu / oesgpu / oes-vpu-verify
 cmd/       安装 / 卸载回调
 patches/   galcore 驱动补丁
 kos/       按内核版本分档的模块集清单
+packaging/ manifest 模板与参数化打包脚本
 docs/      BUILD / PITFALLS / VERSIONS + 取证与实测数据文档
 ```
+
+安装包载荷另含 `gpu/`、`ocl/`、`mali/`、`lib/`、`ui/` 等运行时目录，由 `install_callback` 部署到 `/usr/local/oes-hwaccel`。
 
 ## 编译
 
@@ -189,8 +192,8 @@ ffprobe /tmp/t.hevc
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.3.8** | 12-23 | G12B 零拷贝链路长稳加固：修复循环建/拆会话触发的两次内核 Oops（dmabuf vma close 空指针 + vb2 二次 vunmap），DMABUF mmap 引用计数加固；15 分钟 12 会话循环播放长稳全绿。注入层与 v6.3.7 合一（B帧智能降级默认开启），4K 编码边界实测修正：会话可开但吞吐约 12fps，无实用价值 |同步 12-16 代码修复（gpu.enable 按 /dev/dri 决定、OES_HWDEC_INJECT=1 回调写入、前端注入判据）。 |
 | **v6.3.7** | 12-15 | 8bit 硬解注入层 v27：B帧检测（H.264 NAL slice_type + Exp-Golomb）→ 自动降级软解，默认开启不再撞 40s 超时；全通检测新增「飞牛应用适配」组（mediasrv gpu.enable / socket / LD_PRELOAD 链 / 影视·相册进程 / 相册 NPU） |
-| **v6.3.8** | 12-23 | G12B 零拷贝链路长稳加固：修复循环建/拆会话触发的两次内核 Oops（dmabuf vma close 空指针 + vb2 二次 vunmap），DMABUF mmap 引用计数加固；15 分钟 12 会话循环播放长稳全绿。注入层与 v6.3.7 合一（B帧智能降级默认开启），4K 编码边界实测修正：会话可开但吞吐约 12fps，无实用价值 |
 | **v6.3.6** | 12-15 | 影视转码 8bit H.264 原生硬解注入层随包（默认关闭，长片预热超时边界见「跑起来要注意」）；硬编重定向正式入包；关闭态回归验证通过 |
 | **v6.3.5** | 12-14 | vendor 解码模块自愈：安装时校验并还原被改坏的 `decoder_common.ko` / `amvdec_ports.ko` |
 | **v6.3.4** | 12-12 | GE2D 实机验证数据写进 README；RealVideo 接入源码随包 |
