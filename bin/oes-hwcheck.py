@@ -211,10 +211,22 @@ def collect():
         gen = json.loads(mconf).get("gpu", {}).get("enable")
     except Exception:
         pass
-    g.append(("影视 GPU 加速开关", "PASS" if gen is True else "FAIL",
-              "mediasrv.conf gpu.enable=%s（须为 true，影视才会走硬件转码）" % gen))
+    # ★ v6.3.8：gpu.enable 不再无条件 true，按 /dev/dri 能力决定。
+    #   无 /dev/dri（厂商 mali_kbase 栈）时须为 false，影视走软解+硬编，
+    #   否则 4K H.265 会走原生 G12B 链（DRM PRIME + Vulkan）报 errno -22。
+    has_dri = os.path.exists("/dev/dri/renderD128")
+    expect_gpu = has_dri
+    want = "true" if expect_gpu else "false"
+    gpu_ok = (gen is expect_gpu)
+    g.append(("影视 GPU 加速开关", "PASS" if gpu_ok else "FAIL",
+              "mediasrv.conf gpu.enable=%s（%s ⇒ 应为 %s，%s）" % (
+                  gen,
+                  "有 /dev/dri，走原生 G12B 硬链" if expect_gpu else "无 /dev/dri，影视走软解+硬编",
+                  want,
+                  "符合能力" if gpu_ok else "与能力不匹配")))
     rc, gelog = run("grep -E 'gpu enable:' /usr/trim/logs/mediasrv.log 2>/dev/null | tail -1", 10)
-    g.append(("mediasrv 识别硬件加速", "PASS" if "gpu enable: true" in gelog else "FAIL",
+    expect_log = "gpu enable: true" if expect_gpu else "gpu enable: false"
+    g.append(("mediasrv 识别硬件加速", "PASS" if expect_log in gelog else "FAIL",
               (gelog.strip()[-160:] if gelog.strip() else "未检出 gpu enable 日志")))
     rc, sock = run("ls /run/mediasrv.socket /var/run/mediasrv.socket 2>/dev/null | head -1", 10)
     g.append(("mediasrv 转码 socket", "PASS" if sock.strip() else "FAIL",
