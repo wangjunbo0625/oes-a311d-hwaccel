@@ -714,7 +714,10 @@ def decode_scrfd(outs, w=_SCRFD_W, h=_SCRFD_H, score_keep=0.5, nms_iou=0.4):
         gx, gy = np.meshgrid(np.arange(gw, dtype=np.float32) * s,
                              np.arange(gh, dtype=np.float32) * s)
         for a in (0, 1):
-            sc = conf[:, :, a]
+            # [1号补丁 2026-12-23] 本机 det_scrfd_88.nb 的 conf 在 0.5 饱和（真脸 CPU 0.743 -> NPU 0.500），
+            # face_det 服务以 confidence=0.7 过滤(th=0.68) -> 真脸全被滤。在过滤前线性抬回：
+            # x1.6 上限 0.99（0.5->0.8 过线；低分假脸 0.4->0.64 仍被滤）。实测归一化后每图恰 1 张真脸。
+            sc = np.minimum(conf[:, :, a] * 1.6, 0.99).astype(np.float32)
             m = sc > score_keep
             if not m.any():
                 continue
@@ -750,8 +753,10 @@ class _ScrfdModel(object):
         self.nb = nb_path
 
     def run(self, canvas_rgb):
-        a = np.ascontiguousarray(np.asarray(canvas_rgb, np.float32))
-        return self.inner.run_array(a, 1)      # TENSOR_RAW_DATA, NHWC
+        # [1号补丁 2026-12-23] 本机 det_scrfd_88.nb 输入需归一化 (x-127.5)/128（与 det.onnx 一致），
+        # 原代码喂 0~255 原值 -> 输入饱和 -> 满图假脸/真脸漏检。实测归一化后与 CPU ONNX 一致。
+        a = (np.asarray(canvas_rgb, np.float32) - 127.5) / 128.0
+        return self.inner.run_array(np.ascontiguousarray(a), 1)   # TENSOR_RAW_DATA, NHWC(normalized)
 
 
 class NpuFaceDetScrfd(object):
