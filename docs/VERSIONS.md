@@ -27,16 +27,16 @@
 | H.264 硬解 / 硬编 | ✅ 1080p 单路约 36~48fps；驱动支持多实例并发（720p 2~3 路、1080p 1 路） |
 | HEVC 硬解 8bit | ✅ 1080p 133fps / 4K 51fps |
 | HEVC 硬解 10bit | ✅ 需预加载 `lib/oes_vdec_fix.so`；1080p 103fps / 4K 32fps |
-| HEVC 硬编 8bit | ✅ Wave420L，1080p 零错误 |
+| HEVC 硬编 8bit | ✅ Wave420L，1080p 裸编 48.9fps、零错误（官方 60fps，尚有 11fps 空间） |
 | HEVC 硬编 10bit | ❌ 驱动 OUTPUT 格式只到 8bit |
 | AVS2 / VP9 / VC-1 / MPEG-1/2/4 / MJPEG / AVS1 / MVC | ✅ 统一入口 `oes-vdec-all`（前 8 种实机出帧，其余源码就绪） |
 | AV1 / H.266 / AVS3 | ❌ 芯片与微码层不存在 g12a/g12b 版本 |
 | RealVideo | ❌ 厂商未在该 build 发驱动 |
 | NPU 推理 | ✅ 5.7~5.9ms；人脸检测/识别、相册属性、img2vec |
 | GPU OpenCL | ✅ 3.0，1080p tonemap 4.9ms、4K→1080p 缩放 3.3ms（安装期自动部署 `libMali.so`） |
-| Vulkan | ❌ ARM Vulkan ICD 入口未注册，尚未打通 |
-| JPEG 编码 | ❌ DT 无 jpeg 节点 ⇒ 设备未注册，需 DTB 注入 |
-| 4K50 Main10 实时转码 | ❌ 瓶颈是 4K 10bit 硬解 32fps；4K→1080p 的 30fps 档可行 |
+| Vulkan | ✅ 计算可用（Mali-G52，1.3.231 已枚举，零拷贝缩放链路运行中）；缺 `/dev/dri`，DRM PRIME 与标准图形入口不可用 |
+| JPEG 编码 | 不做（官方有独立硬件编码器，但对 NAS 无实用价值；当前 `/dev/jpegenc` 不在） |
+| 4K50 Main10 实时转码 | ❌ 解码端 4K50 10bit 78fps、Mali Vulkan 缩放 3.3ms/帧均够，瓶颈在 1080p 硬编（H.264 36fps / HEVC 裸编 48.9fps 对 50fps）；4K→1080p 的 30fps 档可行 |
 
 细节、实测数据与逐项对账见 [README 边界](../README.md#边界)。
 
