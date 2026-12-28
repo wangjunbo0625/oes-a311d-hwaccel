@@ -1,11 +1,12 @@
 # oes-a311d-hwaccel
 
-> ## ⚠️ 4K H.265 播放：无 /dev/dri 时必须走软解
+> ## ⚠️ GPU 栈与 4K H.265 播放说明（v6.4.0）
 >
-> 本机（c1278 + 厂商 mali_kbase）没有 `/dev/dri`。`gpu.enable=true` 会让飞牛影视对
-> 4K H.265 走原生 G12B 链（DRM PRIME + Vulkan），报 `errno -22`「播放出错」。
-> v6.3.8 起 `gpu.enable` 按 `/dev/dri` 能力自动决定：无 DRM 时为 `false`（软解+硬编，4K 可播）；
-> 有 DRM（C 方案）时为 `true`（原生硬解）。详见
+> 本机 GPU 在 v6.4.0 走 **panfrost + `/dev/dri`（renderD128）**，GLES/EGL/GPU 计算、旋转、缩放、
+> HDR LUT 均可用；`gpu.enable` 按 `/dev/dri` 能力自动决定（有 DRM 为 `true`）。
+> 飞牛影视 0.8.45 内置服务器转码硬编码 `scale_vulkan`，在 panvk v7 下报
+> `avfilter_graph_config for vfilter error`（原厂 ICD 也指向软 Vulkan，属原厂闭源链路缺陷）；
+> 服务器硬解链 `oes-transcode` 不受影响。历史排查见
 > [4K 播放报错与 GPU 开关](docs/4K播放报错-按DRI决定GPU开关.md)。
 
 > ## ⚠️ 安装必须用网页，不要用手机 App
@@ -30,18 +31,17 @@
 | 单元 | 能做什么 | 怎么做的 |
 |---|---|---|
 | VPU 解码 | 11 种格式共用一个入口：HEVC、H.264、VP9、VC-1、AVS2、AVS1、MJPEG、MPEG-1/2/4、H.264 MVC | `bin/oes-vdec.py`，纯 Python ctypes，一套状态机覆盖全格式 |
-| VPU 编码 | H.264 1080p 约 36fps，支持多路并发；HEVC 1080p 8bit 裸编 48.9fps（官方 60fps，Wave420L）| 自研 `oes_venc_m2m` 加用户态守护进程 |
+| VPU 编码 | H.264 1080p 约 36fps，支持多路并发；HEVC 1080p 8bit 源帧零拷贝 **77.8fps（600 帧长跑 79.4fps，超官方 60fps，Wave420L）** | 自研 `oes_venc_m2m` v5.1.0 源帧零拷贝（OUTPUT 队列 dmabuf 物理地址直传 Wave420L）+ 用户态守护进程 |
 | NPU | 相册人脸检测与识别，单次推理 5.7～5.9ms | galcore 6.4.6 适配 6.18 的电源与内存模型 |
-| GPU | Mali-G52 OpenCL 3.0；1080p tonemap 4.9ms、4K 缩到 1080p 3.3ms | 同芯片的 `libMali.so` 注册成 ICD，安装时自动部署 |
+| GPU | Mali-G52：Panfrost + `/dev/dri`，GLES3.1 Compute；GPU 旋转+缩放 37ms、HDR 33³ LUT 14.95ms/帧（误差 1 LSB）；OpenCL 3.0：1080p tonemap 4.9ms、4K 缩到 1080p 3.3ms | panfrost 开源栈 + `libMali.so`/rusticl 双路径，安装自动部署 |
 | 前端 | 资源管理页显示 GPU/VPU、状态面板含 GPU/NPU/VPU（GPU 与飞牛系统 UI 同源读 panfrost devfreq 真实忙闲比，NPU 与系统 UI 同源读 galcore/load）、硬件全通检测、检查更新 | 运行时注入，不改原厂文件；面板走 unix socket |
 | 影视转码 8bit 硬解 | mediasrv 转码链的 8bit H.264 走 VPU 硬解（v6.3.7 起默认开启，B帧流自动降级为软解+硬编） | `lib/oes_hwdec_inject.so` 注入层，find_decoder 代理 + H264 NAL slice_type 检测（Exp-Golomb） |
 
 几个实测数字，完整的在[编解码实测数据](docs/编解码实测数据.md)：
 
 - 4K50 10bit HDR 硬解 78fps，CPU 占 42%，解码不是瓶颈。
-- 4K50 实时转码目前做不到：解码端 4K50 10bit 78fps、Mali Vulkan 缩放 3.3ms/帧都够，卡在 1080p 硬编——
-  H.264 约 36fps（已超官方 30fps），HEVC 裸编 48.9fps（官方 60fps，差最后 11fps，断点已定位到每帧
-  3.13MB 源拷贝）。4K50 转成 1080p30 可以。
+- 1080p 硬编已全面超过原厂：HEVC 8bit 源帧零拷贝 77.8fps（600 帧长跑 79.4fps，官方 60fps），
+  H.264 约 36fps（官方 30fps）。4K50 转 1080p30 可实时；编码端不再是 4K50 转码的瓶颈。
 - 一条 ffmpeg 串起硬解加硬编会报 `-EINVAL`，得走 `oes-transcode` 的三段式。
 
 ## 边界
@@ -57,7 +57,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 | JPEG 编码 | 官方有独立硬件编码器；/dev/jpegenc 节点在位但接入暂缓（32MB 独立保留区方案曾引发反复硬重启，已回退到稳定 DTB），八项验收 7/8 |
 | HEVC 10bit 编码 | 编码器只收 8bit 输入，QWRT 也一样 |
 | 杜比视界显示 | 解码和 RPU 元数据透传都在（与 QWRT 同源），但 eFuse 没有 DV 授权、hdmi-tx 也是关的，板卡级限制。能做的是剥掉 RPU/EL 解基础层，见[杜比视界取证](docs/杜比视界-反编译取证.md) |
-| Vulkan / 应用层 GLES | 缺 `/dev/dri`，DRM PRIME 与标准图形入口不可用，游戏类加速用不了；Vulkan 计算（Mali-G52，1.3.231 设备已枚举）与 OpenCL 3.0 计算可用，Mali Vulkan 缩放已在零拷贝转码链路中运行。见[GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
+| Vulkan / 应用层 GLES | panfrost + `/dev/dri` 已启用：EGL/GLES3.1 计算、GPU 旋转/缩放、HDR LUT 均实测通过；OpenCL 3.0 亦可用；panvk v7 的 `scale_vulkan` 滤镜链不可用（影视内置转码受原厂闭源链路限制）。见[GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
 | RealVideo 解码 | 芯片缺专用微码，厂商不公开新源码。接口源码随包交付了，但没法实际解码 |
 
 ### 跑起来要注意
@@ -72,7 +72,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 | 硬件单元 | 状态 | 对 NAS 的意义 |
 |---|---|---|
 | 视频硬解 | 已覆盖 | 看片和转码的解码端，11 种格式，最核心 |
-| 视频硬编 | 已覆盖 | 转码的输出端：H.264 1080p 约 36fps（超官方 30fps），HEVC 1080p 裸编 48.9fps（官方 60fps，尚有 11fps 空间） |
+| 视频硬编 | 已覆盖 | 转码的输出端：H.264 1080p 约 36fps（超官方 30fps），HEVC 1080p 8bit 源帧零拷贝 77.8fps / 600 帧长跑 79.4fps（超官方 60fps） |
 | NPU | 已覆盖 | 相册人脸识别，比 CPU 快 |
 | GPU OpenCL | 已覆盖 | HDR 调色、画质处理 |
 | 缩略图链路 | 已覆盖 | 走硬解加 OpenCL |
@@ -80,14 +80,16 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 | 音频硬解 | 未接入 | 音频用 CPU 转码就够了 |
 | 硬件加密 | 未接入 | NAS 场景用不上 |
 | JPEG 编码 | 不做 | 官方有独立硬件编码器，但对 NAS 无实用价值，已结案 |
-| Vulkan / 应用层 GLES | Vulkan 计算可用，标准图形入口不可用 | 无 `/dev/dri`，DRM PRIME 与 GLES 用不了；Mali Vulkan 计算已在零拷贝缩放链路中使用 |
+| Vulkan / 应用层 GLES | GLES/EGL 计算可用；Vulkan 缩放滤镜链不可用 | panfrost `/dev/dri` 在位，GPU 计算/旋转/缩放/HDR LUT 均实测；影视内置 `scale_vulkan` 属原厂闭源缺陷 |
 | AV1 / H.266 / AVS3 / RealVideo | 不可用 | 芯片缺微码 |
 | HDMI 输出 | 不可用 | 板卡禁用 |
 
 说白了，NAS 上用得上的硬件加速基本都覆盖了。没覆盖的那些，要么是芯片不支持，要么接了也没有实际收益。
-对照 A311D 官方数据手册 Rev.08 §2.2，目前唯一「官方承诺但实测尚未摸到」的是 H.265 1080p60 硬编
-（裸编 48.9fps，差最后 11fps；断点已定位到编码前每帧 3.13MB 的源帧拷贝，不是 Wave420L 的物理上限）；
-另一处缺口是 `/dev/dri` 标准图形入口，属板卡/驱动层限制，不建议为它动启动链路。
+对照 A311D 官方数据手册 Rev.08 §2.2，官方承诺的硬编指标（H.264 1080p30、H.265 1080p60）
+均已达到或超过：H.264 实测 36fps，H.265 源帧零拷贝 77.8fps（600 帧长跑 79.4fps）；
+`/dev/dri` 图形栈（panfrost）已就位，GPU 旋转/缩放/HDR 调色/通用算力均实测通过。
+目前未兑现只剩：JPEG 硬编（硬件在位、接入暂缓——32MB 独立保留区方案曾引发反复硬重启，已回退）；
+以及原厂闭源的影视内置 `scale_vulkan` 转码链（服务器硬解链 `oes-transcode` 正常）。
 后面主要是跟着飞牛升级做维护——前端注入和库替换容易被系统升级冲掉，而不是继续加功能。
 
 ### 两台机器的差别
