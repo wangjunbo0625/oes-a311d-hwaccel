@@ -24,7 +24,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，**用电脑网页版应用中心选「手动安装」**装（不要用手机 App，见下方红字）。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.4.1（2026-12-28）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.4.2（2026-12-28）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -65,7 +65,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 - HEVC 8bit 只在冷态稳定。连续快速建拆会话会撞上守护进程的让路租约，表现为下一轮 0 字节，等几十秒自己恢复。
 - 系统自带的 ffmpeg 不认 AVS2。要么自己编 ffmpeg，要么用独立的 `avs2dec` 做离线转码。
 - 前端注入依赖页面结构。fnOS 升级会改 chunk 名和模块导出顺序，锚点得重新定位。
-- 相册 NPU 人脸检测的 `det_scrfd_88.nb` 在 int16 量化下 conf 头 0.5 以上会饱和（贴顶 0.49998）：v6.4.1 起已改为 uint8 RGB24 喂入，并把贴顶值按 0.70 计（修复大量假脸与中/小脸漏检）；彻底解决需重导模型 conf 头。
+- 相册 NPU 人脸检测：v6.4.1 起改为 uint8 RGB24 喂入（修复大量假脸）；v6.4.2 已重导 `det_scrfd_88.nb`（conf 三头 fl=15/max=1.0），贴顶消失、分数即真实置信度（与 ORT 误差 ~1e-3）。
 - VPU JPEG 解码（`/dev/video26`）在 c1278 上会触发 `vdec_set_dmabuf_type` oops 导致进程卡死，v6.4.1 起 `OES_JPEG_VPU` 默认 0（关闭接管）；要实验再显式设 `OES_JPEG_VPU=1`。
 - 影视转码的 8bit H.264 原生硬解（v6.3.7 起）**默认开启**：Amlogic v4l2m2m 解码器不支持 B 帧（驱动级上限），注入层会解析 H.264 NAL 的 slice_type，检测到 B 帧就把该会话自动切回软解、硬编照常，所以长片不再撞 40 秒 worker 超时。无 B 帧流走「硬解+硬编」，有 B 帧流走「软解+硬编」；需要强制关硬解时把 mediasrv drop-in 里的 `OES_HWDEC_INJECT=0` 设回去再重启 mediasrv。
 
@@ -196,13 +196,14 @@ ffprobe /tmp/t.hevc
 
 ## 版本
 
-117 个交付版本，2026-09-29 到 2026-12-28。按代折叠，默认展开最近一代。
+118 个交付版本，2026-09-29 到 2026-12-28。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.4.1</b>（2026-11-28 ~ 12-28）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固 / HEVC 零拷贝正门 / GPU·NPU 真实占用 / 相册 NPU 检测修复</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.4.2</b>（2026-11-28 ~ 12-28）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固 / HEVC 零拷贝正门 / GPU·NPU 真实占用 / 相册 NPU 检测修复 / 时钟死锁修复</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.4.2** | 12-28 | 重导 `det_scrfd_88.nb`：conf 三输出头统一 `fl=15 / max=1.0`，修复 stride-16/32 置信度截顶，人脸分数恢复真实值（lena NPU 0.6640 vs ORT 0.6632），移除 0.4999→0.70 临时抬升；`oes_clkfix` 1.1.0：notifier 只 schedule_work、workqueue 异步纠正 mux，彻底移除 hifi_pll 引用锁定，修复 `fix_notifier_cb` 时钟死锁/30s 硬复位 |
 | **v6.4.1** | 12-28 | 相册 NPU 人脸检测修复：`_ScrfdModel.run()` 由 float32 改为 **uint8 RGB24** 喂入（旧版输出错乱、灌木/字幕出几十上百假脸）；`decode_scrfd()` 修复 `det_scrfd_88.nb` stride-16/32 conf 在 int16 下饱和 0.49998 导致中/小脸漏检（贴顶值恢复 0.70）；VPU JPEG 默认关闭（`OES_JPEG_VPU=0`）且 `patch()` 补开关判断，避免 `/dev/video26` `vdec_set_dmabuf_type` oops 卡死 |
 | **v6.4.0** | 12-28 | GPU/NPU 占用口径统一：`oes_mpgpu_real.ko` 读 panfrost devfreq 真实忙闲比，飞牛系统 UI 与 OES 面板同源一致（转码不再误报 100%，实测 GPU 满载 0→100%、停载回落、转码时 10~17%）；面板新增 NPU 卡片（galcore/load，与系统 UI 同源）；同步现役 v28 B帧重排硬解 + patch10 10bit NV21M + HEVC 零拷贝 v5.1.0；修复旧包覆盖回旧版漏洞；安装回调禁自动重启、禁改 fnEnv/DTB；VP9 P0/P2 4K60 跑绿（300 帧 70.4/66.8fps）；回退 32MB JPEG DTB 消除反复硬重启 |
 | **v6.3.9** | 12-27 | HEVC 源帧零拷贝正门：内核把 OUTPUT 队列 Y/UV dmabuf 物理地址直传 Wave420L，跳过每帧 3.11MB 搬运（1080p 56.1→77.8fps，600 帧长跑 79.4fps，零告警无泄漏）；修 v4l2_m2m 缓冲尾部链表节点被覆盖、DMABUF mmap 回退错页；OES_VENC_ZEROCOPY=0 可回退 |
