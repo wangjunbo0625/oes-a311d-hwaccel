@@ -23,7 +23,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，**用电脑网页版应用中心选「手动安装」**装（不要用手机 App，见下方红字）。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.3.8（2026-12-23）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.4.0（2026-12-28）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -33,7 +33,7 @@
 | VPU 编码 | H.264 1080p 约 36fps，支持多路并发；HEVC 1080p 8bit 裸编 48.9fps（官方 60fps，Wave420L）| 自研 `oes_venc_m2m` 加用户态守护进程 |
 | NPU | 相册人脸检测与识别，单次推理 5.7～5.9ms | galcore 6.4.6 适配 6.18 的电源与内存模型 |
 | GPU | Mali-G52 OpenCL 3.0；1080p tonemap 4.9ms、4K 缩到 1080p 3.3ms | 同芯片的 `libMali.so` 注册成 ICD，安装时自动部署 |
-| 前端 | 资源管理页显示 GPU/VPU、硬件全通检测、检查更新 | 运行时注入，不改原厂文件；面板走 unix socket |
+| 前端 | 资源管理页显示 GPU/VPU、状态面板含 GPU/NPU/VPU（GPU 与飞牛系统 UI 同源读 panfrost devfreq 真实忙闲比，NPU 与系统 UI 同源读 galcore/load）、硬件全通检测、检查更新 | 运行时注入，不改原厂文件；面板走 unix socket |
 | 影视转码 8bit 硬解 | mediasrv 转码链的 8bit H.264 走 VPU 硬解（v6.3.7 起默认开启，B帧流自动降级为软解+硬编） | `lib/oes_hwdec_inject.so` 注入层，find_decoder 代理 + H264 NAL slice_type 检测（Exp-Golomb） |
 
 几个实测数字，完整的在[编解码实测数据](docs/编解码实测数据.md)：
@@ -54,7 +54,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 
 | 项 | 现状 |
 |---|---|
-| JPEG 编码 | 官方有独立硬件编码器；当前 v6.3.8 安装后 `/dev/jpegenc` 不存在，用户态流程未跑通，已定性对 NAS 无实用价值、不再投入 |
+| JPEG 编码 | 官方有独立硬件编码器；/dev/jpegenc 节点在位但接入暂缓（32MB 独立保留区方案曾引发反复硬重启，已回退到稳定 DTB），八项验收 7/8 |
 | HEVC 10bit 编码 | 编码器只收 8bit 输入，QWRT 也一样 |
 | 杜比视界显示 | 解码和 RPU 元数据透传都在（与 QWRT 同源），但 eFuse 没有 DV 授权、hdmi-tx 也是关的，板卡级限制。能做的是剥掉 RPU/EL 解基础层，见[杜比视界取证](docs/杜比视界-反编译取证.md) |
 | Vulkan / 应用层 GLES | 缺 `/dev/dri`，DRM PRIME 与标准图形入口不可用，游戏类加速用不了；Vulkan 计算（Mali-G52，1.3.231 设备已枚举）与 OpenCL 3.0 计算可用，Mali Vulkan 缩放已在零拷贝转码链路中运行。见[GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
@@ -188,17 +188,19 @@ sudo ffmpeg -f lavfi -i 'testsrc=size=1920x1080:rate=30:duration=2' \
 ffprobe /tmp/t.hevc
 ```
 
-**安装一律走电脑网页版应用中心**（`http://<NAS-IP>:5666` → 应用中心 → 手动安装 → 选 fpk），**不要用手机 App**——大包解包超时会报「未知错误」，详见文首红字和[安装须知](docs/安装须知-必须用网页.md)。装完会自动重启（延时 120 秒），重启后 GPU/NPU 才接管。覆盖安装也必须走这个入口。
+**安装一律走电脑网页版应用中心**（`http://<NAS-IP>:5666` → 应用中心 → 手动安装 → 选 fpk），**不要用手机 App**——大包解包超时会报「未知错误」，详见文首红字和[安装须知](docs/安装须知-必须用网页.md)。v6.4.0 起安装过程**不自动重启**、不改写 `/boot/fnEnv.txt` 与 `/boot/dtb`（重启须由用户自行决定）。覆盖安装也必须走这个入口。
 
 ## 版本
 
-114 个交付版本，2026-09-29 到 2026-12-23。按代折叠，默认展开最近一代。
+116 个交付版本，2026-09-29 到 2026-12-28。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.3.8</b>（2026-11-28 ~ 12-23）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.4.0</b>（2026-11-28 ~ 12-28）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固 / HEVC 零拷贝正门 / GPU·NPU 真实占用</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.4.0** | 12-28 | GPU/NPU 占用口径统一：`oes_mpgpu_real.ko` 读 panfrost devfreq 真实忙闲比，飞牛系统 UI 与 OES 面板同源一致（转码不再误报 100%，实测 GPU 满载 0→100%、停载回落、转码时 10~17%）；面板新增 NPU 卡片（galcore/load，与系统 UI 同源）；同步现役 v28 B帧重排硬解 + patch10 10bit NV21M + HEVC 零拷贝 v5.1.0；修复旧包覆盖回旧版漏洞；安装回调禁自动重启、禁改 fnEnv/DTB；VP9 P0/P2 4K60 跑绿（300 帧 70.4/66.8fps）；回退 32MB JPEG DTB 消除反复硬重启 |
+| **v6.3.9** | 12-27 | HEVC 源帧零拷贝正门：内核把 OUTPUT 队列 Y/UV dmabuf 物理地址直传 Wave420L，跳过每帧 3.11MB 搬运（1080p 56.1→77.8fps，600 帧长跑 79.4fps，零告警无泄漏）；修 v4l2_m2m 缓冲尾部链表节点被覆盖、DMABUF mmap 回退错页；OES_VENC_ZEROCOPY=0 可回退 |
 | **v6.3.8** | 12-23 | G12B 零拷贝链路长稳加固：修复循环建/拆会话触发的两次内核 Oops（dmabuf vma close 空指针 + vb2 二次 vunmap），DMABUF mmap 引用计数加固；15 分钟 12 会话循环播放长稳全绿。注入层与 v6.3.7 合一（B帧智能降级默认开启），4K 编码边界实测修正：会话可开但吞吐约 12fps，无实用价值 |同步 12-16 代码修复（gpu.enable 按 /dev/dri 决定、OES_HWDEC_INJECT=1 回调写入、前端注入判据）。 |
 | **v6.3.7** | 12-15 | 8bit 硬解注入层 v27：B帧检测（H.264 NAL slice_type + Exp-Golomb）→ 自动降级软解，默认开启不再撞 40s 超时；全通检测新增「飞牛应用适配」组（mediasrv gpu.enable / socket / LD_PRELOAD 链 / 影视·相册进程 / 相册 NPU） |
 | **v6.3.6** | 12-15 | 影视转码 8bit H.264 原生硬解注入层随包（默认关闭，长片预热超时边界见「跑起来要注意」）；硬编重定向正式入包；关闭态回归验证通过 |
