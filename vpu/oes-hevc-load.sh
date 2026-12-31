@@ -18,9 +18,9 @@ BASE=/usr/local/oes-hwaccel
 STATE=/run/oes-hevc.ready
 log(){ echo "[oes-hevc] $1"; }
 
-# 候选目录（按优先级）：系统盘包内 → 数据盘开发目录
-DIRS="$BASE/hevc $BASE/waveon2 /vol1/oes-hwaccel-data/waveon2"
-VDIRS="$BASE/hevc $BASE/vcopy2 /vol1/oes-hwaccel-data/vcopy2"
+# v6.4.4：只从包内系统盘加载，不再从数据盘 fallback insmod 未签名 .ko
+DIRS="$BASE/hevc $BASE/waveon2"
+VDIRS="$BASE/hevc $BASE/vcopy2"
 FW="$BASE/wave/monet.bin"
 
 # ★ v6.2.17：固件自愈。包只投放 $BASE/hevc/monet.bin，而 vencd 读的是
@@ -29,7 +29,7 @@ FW="$BASE/wave/monet.bin"
 #   这里开机自动补回，不再依赖手工建立。
 if [ ! -s "$FW" ]; then
     mkdir -p "$BASE/wave" 2>/dev/null
-    for src in "$BASE/hevc/monet.bin" "$BASE/hevc-data/monet.bin" /vol1/oes-hwaccel-data/hevc/monet.bin; do
+    for src in "$BASE/hevc/monet.bin" "$BASE/hevc-data/monet.bin"; do
         [ -s "$src" ] || continue
         ln -sfn "$src" "$FW" 2>/dev/null || cp -f "$src" "$FW" 2>/dev/null
         [ -s "$FW" ] && { log "固件软链已补: $FW -> $src"; break; }

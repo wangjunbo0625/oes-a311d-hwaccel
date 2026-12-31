@@ -67,8 +67,8 @@ if ! grep -q oes_venc_m2m /proc/modules; then
     exit 1
 fi
 
-# 任务通道节点放开权限（mediasrv 可能非 root）
-[ -e /dev/oes-vencd ] && chmod 0666 /dev/oes-vencd 2>/dev/null
+# v6.4.4：任务通道节点保持内核默认 0600（仅 root 守护进程与 CLI 可用）
+[ -e /dev/oes-vencd ] && chmod 0600 /dev/oes-vencd 2>/dev/null
 
 # ★ v4.3.0 修复（第三方实测缺陷⑥：日志占用）：
 #   旧版此处**写死 `-v`**，daemon 每帧打印一行 → 实测开机数小时

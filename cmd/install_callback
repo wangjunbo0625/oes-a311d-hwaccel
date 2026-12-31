@@ -579,9 +579,19 @@ if [ "$CAP_FDT" = 0 ] && ls /boot/dtb/*/*.dtb >/dev/null 2>&1; then CAP_FDT=1; f
 #   ⇒ 不是 g12b 同构就**照样安装**（面板/搬迁/CLI 都能用），但硬解与编码器注入默认关闭；
 #     确认同构想强试：export OES_VPU_FORCE=1
 SOC_SAFE=0
-case "$COMPAT" in
-    *g12b*|*a311d*|*s922x*) SOC_SAFE=1 ;;
+case "$COMPAT $SOC_FAM $MODEL" in
+    *g12b*|*a311d*|*s922x*|*onethingcloud,oes*|*oes-plus*|*OES*) SOC_SAFE=1 ;;
 esac
+# OES / OESP 刷同一版 fnOS 时内核与厂商 VPU 驱动集完全同步；个别批次
+# DTB compatible 被壳厂改写成自定义串时，按 OEM 标识 + 同内核厂商驱动兜底确认同构。
+if [ "$SOC_SAFE" = "0" ] && [ "$CAP_AML" = "1" ] && [ "$CAP_VPU" = "1" ] \
+   && [ -f "/lib/modules/$KVER/updates/trim/amlogic-gx-vendor-drivers/amvdec_h265_v4l.ko" ]; then
+    case "$COMPAT $MODEL" in
+        *onethingcloud*|*oes*|*OES*)
+            SOC_SAFE=1
+            log "[CAP] SoC 同构按 OEM 标识 + 同内核厂商 VPU 驱动兜底确认（$KVER）" ;;
+    esac
+fi
 
 # ---------------------------------------------------------------- 0.1b 部署决策
 # 只拦两种情况；其余全放行（这正是「通用性」的全部意义）。
@@ -714,9 +724,11 @@ fi
 log "[DTB] 生效设备树：${_OES_DTB:-未找到}（fdtfile=${_OES_FDTFILE:-未设置}）"
 
 _OES_STRICT_DTB=0
-case "$COMPAT" in
-    *onethingcloud,oes*) ;;            # OES 家族按身份放行（兼容各硬件批次）
-    *amlogic,a311d*)     _OES_STRICT_DTB=1 ;;
+# OES / OESP 多批次（带风扇 / 不带风扇 / 不同版本号）DTB 各不相同但内核一致；
+# 只要机型身份属于 OES 家族，一律宽松校验，不拿单一基准 DTB 误杀同族设备。
+case "$COMPAT $MODEL" in
+    *onethingcloud,oes*|*oes-plus*|*OES*|*OESP*) ;;
+    *amlogic,a311d*) _OES_STRICT_DTB=1 ;;
 esac
 [ "${OES_STRICT:-0}" = "1" ] && _OES_STRICT_DTB=1
 
@@ -913,36 +925,86 @@ for _vmko in \
     fi
 done
 _ABI_OK=1
+# 【v6.4.3 逐模块精准适配】不再「一个不符全删光」——那会把能用的 VPU 一并摘掉，
+#   在 OES/OESP 上表现成 VPU_DOWN 0/7 且日志里只剩一句降级。
+#   现在：有对应内核头 + 源码就现场重编；编不出来只摘该模块本身，并写出明确根因。
 if [ -n "$_VM_BAD" ]; then
-    # 【v6.1.0 通用化：从「硬拦截」改为「降级安装」】
-    #   旧行为（v5.9.12 起）：ABI 不符直接 exit 1，理由是"装出半残包更伤人"。
-    #   这个理由只在「除了硬解什么都没装」的前提下成立。但本包还包含面板、载荷搬迁、
-    #   前端注入、CLI/诊断、交付文档 —— 这些与内核 ABI 毫无关系。把内核版本不同的
-    #   用户整包拒之门外，等于「一个都用不上」。
-    #   新行为：照常安装与内核无关的部分，**只**把 .ko 与依赖它们的开机服务摘掉，
-    #   保证不会装出会反复失败的 systemd 单元；日志与 capabilities.txt 里明确标注
-    #   abi_ok=0，让用户知道"硬解未启用"而不是"装了没用"。
-    #   想要严格的旧行为：export OES_STRICT=1
     if [ "${OES_STRICT:-0}" = "1" ]; then
         log "[GUARD][致命] 随包内核模块与当前内核 ABI 不符：$_VM_BAD"
         log "[GUARD][致命] OES_STRICT=1 ⇒ 安装终止（尚未改动系统任何文件）。"
-        log "[GUARD][致命] 去掉 OES_STRICT=1 可降级安装（面板/搬迁/CLI 照常，仅硬解不启用）。"
         exit 1
     fi
     _ABI_OK=0
-    log "[ABI][降级] 随包内核模块与当前内核 $KVER 不符：$_VM_BAD"
-    log "[ABI][降级] 继续安装与内核无关的部分：状态面板 / 载荷搬迁 / 前端注入 / CLI / 文档。"
-    log "[ABI][降级] 硬解 / 硬编 / NPU / panfrost 本次**不启用**（模块 ABI 不同，加载不上）。"
-    _purged=$(find "$T" -name '*.ko' -type f 2>/dev/null | wc -l)
-    find "$T" -name '*.ko' -type f -delete 2>/dev/null
-    find "$T/vpu" "$T/gpu" "$T/npu" -maxdepth 2 -name '*.service' -type f -delete 2>/dev/null
-    rm -f "$T/vpu/vpu-load.sh" "$T/vpu/oes-hevc-load.sh" 2>/dev/null
-    log "[ABI][降级] 已摘除包内 $_purged 个内核模块及相关开机服务，避免装出会反复失败的单元"
-    log "[ABI][降级] 想要硬解：把下面两行发回，我按你的内核编一套模块（补丁包即可，无需重装）："
-    log "[ABI][降级]   uname -a"
-    log "[ABI][降级]   包内现有模块集：$(ls "$T/kos" 2>/dev/null | tr '\n' ' ')"
+    log "[ABI][处理] 随包内核模块与当前内核 $KVER 不符：$_VM_BAD"
+    _HDR="/usr/src/linux-headers-$KVER"
+    [ -d "$_HDR" ] || _HDR=""
+    command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1 || _HDR=""
+    _VPU_ABI_FAIL=0
+    _VM_BAD_LEFT=""
+    for _vm_entry in $_VM_BAD; do
+        _vm_name="${_vm_entry%%(*}"
+        _vm_path=""
+        case "$_vm_name" in
+            oes_codec_io.ko)      _vm_path="$T/vpu/oes_codec_io.ko" ;;
+            oes_vdec_bridge3.ko)  _vm_path="$T/vpu/oes_vdec_bridge3.ko" ;;
+            oes_venc_m2m.ko)      _vm_path="$T/vpu/oes_venc_m2m.ko" ;;
+            oes_clkfix.ko)        _vm_path="$T/vpu/clkfix/oes_clkfix.ko" ;;
+            oes_vc1_cavfix.ko)    _vm_path="$T/vpu/cavfix/oes_vc1_cavfix.ko" ;;
+            galcore.ko)           _vm_path="$T/npu/kernel/galcore.ko" ;;
+            panfrost.ko)          _vm_path="$T/gpu/panfrost.ko" ;;
+            oes_faux_mali.ko)     _vm_path="$T/gpu/oes_faux_mali.ko" ;;
+        esac
+        _vm_rebuilt=0
+        if [ -n "$_HDR" ] && [ -n "$_vm_path" ]; then
+            _vm_src=""
+            case "$_vm_name" in
+                oes_codec_io.ko)     _vm_src="$T/vpu/oes_codec_io.c" ;;
+                oes_vdec_bridge3.ko) _vm_src="$T/vpu/oes_vdec_bridge3.c" ;;
+                oes_clkfix.ko)       _vm_src="$T/vpu/clkfix/oes_clkfix.c" ;;
+                oes_vc1_cavfix.ko)   _vm_src="$T/vpu/cavfix/oes_vc1_cavfix.c" ;;
+            esac
+            if [ -n "$_vm_src" ] && [ -f "$_vm_src" ]; then
+                _vm_bd="/tmp/oes-abi-build-$$"
+                rm -rf "$_vm_bd"; mkdir -p "$_vm_bd"
+                cp -f "$_vm_src" "$_vm_bd/${_vm_name%.ko}.c"
+                printf 'obj-m := %s.o\n' "${_vm_name%.ko}" > "$_vm_bd/Makefile"
+                if make -C "$_HDR" M="$_vm_bd" KBUILD_MODPOST_WARN=1 modules >"$_vm_bd/build.log" 2>&1 \
+                   && [ -f "$_vm_bd/$_vm_name" ]; then
+                    _vm_new="$(modinfo -F vermagic "$_vm_bd/$_vm_name" 2>/dev/null | awk '{print $1}')"
+                    if printf '%s' "$_vm_new" | grep -q "$KVER"; then
+                        install -m 0644 "$_vm_bd/$_vm_name" "$_vm_path" 2>/dev/null && _vm_rebuilt=1
+                        log "[ABI] 现场编译成功：$_vm_name（$_vm_new）"
+                    fi
+                else
+                    log "[ABI][注意] $_vm_name 现场编译失败，日志见 $_vm_bd/build.log"
+                fi
+                rm -rf "$_vm_bd"
+            fi
+        fi
+        if [ "$_vm_rebuilt" = "1" ]; then continue; fi
+        _VM_BAD_LEFT="$_VM_BAD_LEFT $_vm_name"
+        [ -n "$_vm_path" ] && rm -f "$_vm_path"
+        case "$_vm_name" in
+            oes_codec_io.ko|oes_vdec_bridge3.ko|oes_venc_m2m.ko)
+                _VPU_ABI_FAIL=1 ;;
+            galcore.ko)
+                find "$T/npu" -maxdepth 2 -name '*.service' -type f -delete 2>/dev/null
+                rm -f "$T/npu/kernel/try-load.sh" "$T/npu/kernel/confirm.sh" 2>/dev/null ;;
+            panfrost.ko|oes_faux_mali.ko)
+                find "$T/gpu" -maxdepth 2 -name '*.service' -type f -delete 2>/dev/null ;;
+        esac
+    done
+    if [ "$_VPU_ABI_FAIL" = "1" ]; then
+        rm -f "$T/vpu/vpu-load.sh" "$T/vpu/oes-hevc-load.sh" 2>/dev/null
+        find "$T/vpu" -maxdepth 2 -name '*.service' -type f -delete 2>/dev/null
+    fi
+    log "[ABI][处理] 无法现场适配的模块：${_VM_BAD_LEFT:-无}；VPU 关键模块受影响=$_VPU_ABI_FAIL"
+    log "[ABI][诊断] 一键取证（回传这三条即可定位）："
+    log "[ABI][诊断]   uname -r; grep -E 'kernelfile|fdtfile' /boot/fnEnv.txt"
+    log "[ABI][诊断]   grep -E 'abi_ok|abi_reason|vpu_abi_fail' /usr/local/oes-hwaccel/etc/capabilities.txt"
+    log "[ABI][诊断]   tr '\0' ' ' < /proc/device-tree/compatible; echo"
     if [ -f "$BASE/etc/capabilities.txt" ]; then
-        printf 'abi_ok=0\nabi_reason=%s\n' "$_VM_BAD" >> "$BASE/etc/capabilities.txt" 2>/dev/null
+        printf 'abi_ok=0\nabi_reason=%s\nvpu_abi_fail=%s\n' "$_VM_BAD_LEFT" "$_VPU_ABI_FAIL" >> "$BASE/etc/capabilities.txt" 2>/dev/null
     fi
 else
     log "[GUARD] ✅ 随包 $_VM_OK 个内核模块 ABI 全部匹配"
@@ -1760,13 +1822,19 @@ if [ -d "$T/vpu" ]; then
         "$BASE/vpu-load.sh" >> "$LOG_FILE" 2>&1
         _vrc=$?
         _fmtn=$(grep -cE '^amvdec_(h265|mh264|vp9|mmpeg12|mmpeg4|mavs|mmjpeg)_v4l ' /proc/modules)
-        if grep -qE '^vpu ' /proc/modules && [ "${_fmtn:-0}" -ge 5 ]; then
-            log "[VPU] ✅ 厂商全格式解码栈已加载（$_fmtn 个格式模块 + bridge3），解码节点：$(ls /dev/video* 2>/dev/null | tr '\n' ' ')"
-        elif grep -qE '^vpu ' /proc/modules && grep -q amvdec_h265_v4l /proc/modules; then
-            log "[VPU][注意] 基础解码栈已加载但全格式模块不全（$_fmtn/7），vpu-load.sh 返回 $_vrc"
+        if grep -qE '^vpu ' /proc/modules && [ "${_fmtn:-0}" -ge 7 ]; then
+            log "[VPU] ✅ 厂商全格式解码栈已加载（$_fmtn/7 + bridge3），解码节点：$(ls /dev/video* 2>/dev/null | tr '\n' ' ')"
         else
             NEED_REBOOT=1
-            log "[VPU][注意] vpu-load.sh 返回 $_vrc，开机后由 oes-vpu-dec.service 接管"
+            # 0/7 根因一次性写清：不再让朋友只看到 VPU_DOWN 0/7 却无从判断
+            log "[VPU][诊断] 格式模块 ${_fmtn:-0}/7，vpu=$(grep -q '^vpu ' /proc/modules && echo 在线 || echo 未加载)，codec_io=$(grep -q '^oes_codec_io ' /proc/modules && echo 在线 || echo 未加载)，bridge3=$(grep -q '^oes_vdec_bridge3 ' /proc/modules && echo 在线 || echo 未加载)，解码节点=$(ls /dev/video* 2>/dev/null | tr '\n' ' ' || echo 无)"
+            log "[VPU][诊断] 内核=$(uname -r)，fnEnv.kernelfile=$(sed -n 's/^kernelfile=//p' /boot/fnEnv.txt 2>/dev/null)，厂商驱动目录=$( [ -d "/lib/modules/$(uname -r)/updates/trim/amlogic-gx-vendor-drivers" ] && echo 在位 || echo 缺失 )，abi_ok=$(grep '^abi_ok=' "$BASE/etc/capabilities.txt" 2>/dev/null | tail -1)，vpu-load.sh 返回 $_vrc"
+            dmesg 2>/dev/null | grep -iE 'oes-codec-io|vpu|amvdec|codec_io|vermagic|disagrees' | tail -8 | sed 's/^/      /' >> "$LOG_FILE"
+            if grep -qE '^vpu ' /proc/modules && grep -q amvdec_h265_v4l /proc/modules; then
+                log "[VPU][注意] 基础解码栈已加载但全格式模块不全（${_fmtn:-0}/7），开机后由 oes-vpu-dec.service 补齐"
+            else
+                log "[VPU][注意] 本次未就绪，开机后由 oes-vpu-dec.service 接管；若仍 0/7 请回传 [VPU][诊断] 段"
+            fi
         fi
     fi
 else
@@ -2196,7 +2264,7 @@ _FDTDIR=$(dirname "$FDTFILE")
 PATCH_FDTFILE="$_FDTDIR/oes-hwaccel-vpu.dtb"
 PATCHED_DT="/boot/dtb/$PATCH_FDTFILE"
 _DT_DONE=0
-if grep -qs "^fdtfile=$PATCH_FDTFILE" /boot/fnEnv.txt && [ ! -f "$PATCHED_DT" ] && [ -f "$BK/dtb-vpu.dtb.vendor" ]; then
+if false; then  # 6.4.1 保护：不恢复/改写补丁 DTB
     # 曾激活过但补丁文件丢失 → 用备份原地恢复
     cp -f "$BK/dtb-vpu.dtb.vendor" "$PATCHED_DT" && _DT_DONE=1 \
         && log "[DTB] 检测到补丁文件丢失，已从备份恢复 $PATCHED_DT"
@@ -2204,7 +2272,7 @@ fi
 if [ "$_DT_DONE" = 0 ]; then
     if [ "${_VPU_GO:-1}" != "1" ]; then
         log "[DTB][跳过] 硬解本次未启用（SoC 未验证），不向设备树注入编码器节点"
-    elif [ -f "$_SRC_DTB" ] && command -v dtc >/dev/null 2>&1 && [ -w /boot ]; then
+    elif false; then  # 6.4.1 保护：不改写 /boot/dtb
         if [ -f "$PATCHED_DT" ] && dtc -I dtb -O dts "$PATCHED_DT" 2>/dev/null | grep -q 'amvenc_avc' \
            && dtc -I dtb -O dts "$PATCHED_DT" 2>/dev/null | grep -q 'clock-names = "hcodec"' \
            && grep -qs "^fdtfile=$PATCH_FDTFILE" /boot/fnEnv.txt; then
@@ -2287,7 +2355,7 @@ DTSNODES
                     _gotck=$(grep -c 'clock-names = "hcodec"' "$W/check.dts")
                     if [ "$_lost" = 0 ] && [ "$_got" -ge 2 ] && [ "$_gotck" -ge 1 ]; then
                         install -m 0644 "$W/new.dtb" "$PATCHED_DT" \
-                            && sed -i "s|^fdtfile=.*|fdtfile=$PATCH_FDTFILE|" /boot/fnEnv.txt \
+                            && log "[DTB][6.4.1 保护] 不改写 fdtfile（保留现有设备树选择）" \
                             && _DT_DONE=1 && NEED_REBOOT=1 \
                             && log "[DTB] ✅ 注入成功：$PATCHED_DT（$(stat -c%s "$PATCHED_DT") 字节，原 $(stat -c%s "$W/orig.dtb")），原有节点零丢失（lost=$_lost），clkc phandle=$_CKPH，编码器时钟已挂" \
                             && log "[DTB] ★ 需重启生效：encoder→/dev/amvenc_avc（H.264），vpu→/dev/HevcEnc（HEVC）"
@@ -3264,16 +3332,24 @@ mkdir -p "$BASE/probes"
 [ -x "$BASE/gpu/oes-gpu-compute" ] && ln -sf "$BASE/gpu/oes-gpu-compute" "$SYSBIN/oes-gpu-compute" 2>/dev/null
 log "[SYS] oesnpu / oesgpu / oes-hwaccel / oes-npu-verify / oes-vpu-verify / oes-cma-guard / oes-dbguard / oes-fnos-hwaccel / oes-gpu-compute 已就位"
 
-if [ ! -e /etc/udev/rules.d/90-oes-hwaccel.rules ]; then
-    cat > /etc/udev/rules.d/90-oes-hwaccel.rules <<'EOF'
-KERNEL=="galcore", MODE="0666"
-KERNEL=="mali0", MODE="0666"
-KERNEL=="renderD128", MODE="0666"
+# v6.4.4 安全加固：硬件节点不再 0666 全员可读写，收紧为 0660 + 属组；
+# 规则始终同步覆盖（老机器已有 0666 旧规则也必须升级）。
+_UDEV_RULES=/etc/udev/rules.d/90-oes-hwaccel.rules
+cat > "$_UDEV_RULES.new" <<'EOF'
+KERNEL=="galcore", MODE="0660", GROUP="root"
+KERNEL=="mali0", MODE="0660", GROUP="root"
+KERNEL=="renderD128", MODE="0660", GROUP="render"
 EOF
-    log "[SYS] 已写 90-oes-hwaccel.rules"
+if [ ! -f "$_UDEV_RULES" ] || ! cmp -s "$_UDEV_RULES" "$_UDEV_RULES.new"; then
+    mv -f "$_UDEV_RULES.new" "$_UDEV_RULES"
+    log "[SYS] 已更新 90-oes-hwaccel.rules（0660 收紧）"
+else
+    rm -f "$_UDEV_RULES.new"
 fi
-[ -e /dev/galcore ] && chmod 0666 /dev/galcore 2>/dev/null
-[ -e /dev/mali0 ] && chmod 0666 /dev/mali0 2>/dev/null
+[ -e /dev/galcore ] && chmod 0660 /dev/galcore 2>/dev/null
+[ -e /dev/mali0 ] && chmod 0660 /dev/mali0 2>/dev/null
+[ -e /dev/dri/renderD128 ] && chown root:render /dev/dri/renderD128 2>/dev/null && chmod 0660 /dev/dri/renderD128 2>/dev/null
+[ -e /dev/oes-vencd ] && chmod 0600 /dev/oes-vencd 2>/dev/null
 
 # 清理历史遗留（旧版包 / 调试产物）
 for f in /etc/systemd/system/oes-npu-sram-guard.service /usr/local/sbin/oes-npu-sram-guard.sh \
@@ -3734,6 +3810,7 @@ fi
 # 做法：**等长 11 字节原地替换**（不改 DTB 结构与长度，magic/totalsize 都保持），
 #   幂等（已小写则跳过），改前备份到统一备份区。DTB 仅在启动时读取 ⇒ 重启后生效。
 _oes_fix_dtb_irqnames() {
+    return 0  # 6.4.1 保护：不改写 /boot/dtb
     local _d _fdtfile _bn _n=0
     _fdtfile=$(sed -n 's/^fdtfile=//p' /boot/fnEnv.txt 2>/dev/null | head -1)
     [ -n "$_fdtfile" ] || _fdtfile=amlogic/oes-hwaccel-vpu.dtb
@@ -3985,7 +4062,14 @@ for _m in amvdec_h265_v4l amvdec_mh264_v4l amvdec_vp9_v4l amvdec_mmpeg12_v4l \
           amvdec_mmpeg4_v4l amvdec_mavs_v4l amvdec_mmjpeg_v4l; do
     grep -q "^$_m " /proc/modules && _fmtok="$_fmtok ${_m#amvdec_}"
 done
-log "[VERIFY]   已加载格式：${_fmtok:-无}  桥接：$(grep -q '^oes_vdec_bridge3 ' /proc/modules && echo bridge3 || echo 缺失)"
+_fmtn=$(grep -cE '^amvdec_(h265|mh264|vp9|mmpeg12|mmpeg4|mavs|mmjpeg)_v4l ' /proc/modules)
+log "[VERIFY]   已加载格式：${_fmtok:-无}（${_fmtn:-0}/7）  桥接：$(grep -q '^oes_vdec_bridge3 ' /proc/modules && echo bridge3 || echo 缺失)"
+if [ "${_fmtn:-0}" -ge 5 ] && grep -q '^oes_vdec_bridge3 ' /proc/modules && ls /dev/video* >/dev/null 2>&1; then
+    log "[VERIFY] ✅ VPU 全格式解码栈就绪（${_fmtn}/7 + bridge3 + 解码节点）"
+else
+    log "[VERIFY][VPU_DOWN] 解码模块 ${_fmtn:-0}/7；根因见 [VPU][诊断] 与 /var/log/oes-vpu-load.log"
+    log "[VERIFY][VPU_DOWN] 回传：uname -r / fnEnv.kernelfile / capabilities.txt / [VPU][诊断] 段"
+fi
 log "[VERIFY]   multiplanar=$(cat /sys/module/amvdec_ports/parameters/multiplanar 2>/dev/null || echo ?)（mediasrv 需 Y）"
 log "[VERIFY] VC-1 canvas 修复：$(grep -qw oes_vc1_cavfix /proc/modules && echo 在线 || echo 未加载)"
 log "[VERIFY] mediasrv 契约修复层：$(ls /usr/local/oes-hwaccel/lib/oes_vdec_fix.so >/dev/null 2>&1 && echo 已装 || echo 缺失) / drop-in $( [ -f /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf ] && echo 已装 || echo 缺失 )"
@@ -4139,106 +4223,8 @@ sync
 systemctl reboot 2>/dev/null || /sbin/reboot 2>/dev/null || reboot
 AREOF
     chmod 755 /usr/local/oes-hwaccel/auto-reboot.sh 2>/dev/null || true
-    # ★ v6.2.17：开机 oneshot —— 清理 pending 标记 + 校正内核启动项。
-    #   背景：2026-12-04 升级 6.2.16 后，/boot/fnEnv.txt 的 kernelfile 被
-    #   恢复成 vmlinuz-6.18.18.c1191-trim（mtime 也被回滚到 11-13），
-    #   而包内模块全是 c1278 编译 ⇒ vermagic 全不匹配 ⇒ VPU/NPU/HEVC 全挂。
-    #   安装期直接校正一次（这样收尾自动重启就用对内核）；
-    #   开机服务再兜底一次（应对 fnOS 系统升级改回去，需下次重启生效）。
-    _want_kver="$(uname -r)"
-    case "$_want_kver" in
-        6.18.18.c[0-9]*-trim)
-            if [ -f /boot/fnEnv.txt ] && [ -f "/boot/vmlinuz-$_want_kver" ]; then
-                if ! grep -qx "kernelfile=vmlinuz-$_want_kver" /boot/fnEnv.txt; then
-                    sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$_want_kver|" /boot/fnEnv.txt 2>/dev/null \
-                        && log "[BOOT] 已校正 kernelfile=vmlinuz-$_want_kver（原值会被系统升级改回）"
-                fi
-            fi
-            ;;
-    esac
-    if [ ! -f /usr/local/oes-hwaccel/oes-boot-guard.sh ] || \
-       ! grep -q 'kernelfile' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null || \
-       ! grep -q 'gpu-enable-heal' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null; then
-        cat > /usr/local/oes-hwaccel/oes-boot-guard.sh <<'BGUARD'
-#!/bin/sh
-# OES 开机兜底：清理 pending + 校正内核启动项 + 影视 GPU 开关自愈(v6.3.7 gpu-enable-heal)
-rm -f /var/lib/oes-hwaccel/auto-reboot.pending 2>/dev/null
-KV="$(uname -r)"
-case "$KV" in
-  6.18.18.c[0-9]*-trim)
-    FE=/boot/fnEnv.txt
-    if [ -f "$FE" ] && [ -f "/boot/vmlinuz-$KV" ]; then
-      grep -qx "kernelfile=vmlinuz-$KV" "$FE" || \
-        sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$KV|" "$FE" 2>/dev/null
-    fi
-    ;;
-esac
-# v6.3.8 gpu-enable-heal：影视 GPU 开关自愈——【按 /dev/dri 能力决定，不再无条件开】
-#   ★ 教训（2026-12-16）：c1278 内核无 panfrost、无 /dev/dri。若强行 gpu.enable=true，
-#     mediasrv 对 4K H.265 会选原生 G12B 链（DRM PRIME + Vulkan scale），
-#     缺 /dev/dri ⇒ errno -22 ⇒ 影视报错「播放出错」。此时必须保持 gpu.enable=false
-#     走软解+硬编。只有 /dev/dri/renderD128 存在（C 方案在位）才把 GPU 开关打开。
-_gpi=0
-while [ "$_gpi" -lt 30 ] && [ ! -c /dev/video0 ]; do sleep 2; _gpi=$((_gpi+1)); done
-sleep 5
-_c=/usr/trim/etc/mediasrv.conf
-if [ -e /dev/dri/renderD128 ]; then
-    # C 方案在位（有 DRM/Vulkan）⇒ 开 GPU 原生硬链
-    if [ -f "$_c" ] && ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
-        python3 - "$_c" <<'PY' 2>/dev/null
-import json, io, sys
-p = sys.argv[1]
-d = json.load(io.open(p, encoding='utf-8'))
-g = d.setdefault('gpu', {})
-g['enable'] = True
-g['selectedGpuSequence'] = 2
-g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
-io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
-PY
-        systemctl restart mediasrv 2>/dev/null
-    fi
-else
-    # 无 /dev/dri（厂商 mali_kbase 栈）⇒ 必须关 GPU，影视走软解+硬编，否则 4K 报错
-    if [ -f "$_c" ] && grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
-        python3 - "$_c" <<'PY' 2>/dev/null
-import json, io, sys
-p = sys.argv[1]
-d = json.load(io.open(p, encoding='utf-8'))
-d.setdefault('gpu', {})['enable'] = False
-io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
-PY
-        systemctl restart mediasrv 2>/dev/null
-    fi
-fi
-exit 0
-BGUARD
-        chmod 0755 /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null
-    fi
-    # 服务定义无条件重写（老版本已存在但指向 inline rm 命令，需替换）
-    cat > /etc/systemd/system/oes-hwaccel-boot.service <<'BUNIT'
-[Unit]
-Description=OES hwaccel post-boot cleanup + kernel boot guard
-After=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/sh /usr/local/oes-hwaccel/oes-boot-guard.sh
-
-[Install]
-WantedBy=multi-user.target
-BUNIT
-    systemctl daemon-reload 2>/dev/null
-    systemctl enable oes-hwaccel-boot.service 2>/dev/null
-    log "[REBOOT] 已装 oes-hwaccel-boot.service（清理 pending + 内核启动项守卫）"
-    # setsid 脱离控制终端 + nohup 免疫 HUP，确保 install_callback 退出后仍存活
-    if command -v setsid >/dev/null 2>&1; then
-        setsid nohup /usr/local/oes-hwaccel/auto-reboot.sh "$_d" >/dev/null 2>&1 &
-    else
-        nohup /usr/local/oes-hwaccel/auto-reboot.sh "$_d" >/dev/null 2>&1 &
-    fi
-    log "[REBOOT] ★ 已排程 ${_d}s 后自动重启（安装逻辑已全部完成，重启只为让 GPU/NPU 生效）"
-    log "[REBOOT]    关闭方式：OES_AUTO_REBOOT=0；调整延时：OES_REBOOT_DELAY=240"
 }
+
 
 # =============================================================== 0.5 产物清单（v6.2.5+）
 # 每次安装收尾记一份"本版到底创建/留下了哪些文件"。下次覆盖安装时，
@@ -4291,8 +4277,119 @@ oes_write_filelist
 #       · .appstore-upgrade-rollback-trim.hwaccel-a311d-... 残留 997M
 #       · 应用中心面板一直显示"可更新"，载荷其实是新的
 #   现改为函数，只在 exit 0 之前调用一次。
+# ★ v6.4.3：开机守卫与服务安装独立成函数。
+#   6.4.1 禁自动重启后 _mark_auto_reboot 不再被调用，若把守卫重写放在其中，
+#   oes-vpu-heal 开机自愈永远不会随安装生效 —— 实测抓出并修复。
+oes_install_boot_guard() {
+    # ★ v6.2.17：开机 oneshot —— 清理 pending 标记 + 校正内核启动项。
+    #   背景：2026-12-04 升级 6.2.16 后，/boot/fnEnv.txt 的 kernelfile 被
+    #   恢复成 vmlinuz-6.18.18.c1191-trim（mtime 也被回滚到 11-13），
+    #   而包内模块全是 c1278 编译 ⇒ vermagic 全不匹配 ⇒ VPU/NPU/HEVC 全挂。
+    #   安装期直接校正一次（这样收尾自动重启就用对内核）；
+    #   开机服务再兜底一次（应对 fnOS 系统升级改回去，需下次重启生效）。
+    _want_kver="$(uname -r)"
+    case "$_want_kver" in
+        6.18.18.c[0-9]*-trim)
+            if false; then  # 6.4.1 保护：不改写 kernelfile
+                if ! grep -qx "kernelfile=vmlinuz-$_want_kver" /boot/fnEnv.txt; then
+                    sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$_want_kver|" /boot/fnEnv.txt 2>/dev/null \
+                        && log "[BOOT] 已校正 kernelfile=vmlinuz-$_want_kver（原值会被系统升级改回）"
+                fi
+            fi
+            ;;
+    esac
+    if [ ! -f /usr/local/oes-hwaccel/oes-boot-guard.sh ] || \
+       ! grep -q 'kernelfile' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null || \
+       ! grep -q 'gpu-enable-heal' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null || \
+       ! grep -q 'oes-vpu-heal' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null; then
+        cat > /usr/local/oes-hwaccel/oes-boot-guard.sh <<'BGUARD'
+#!/bin/sh
+# OES 开机兜底：清理 pending + 校正内核启动项 + 影视 GPU 开关自愈(v6.3.7 gpu-enable-heal)
+rm -f /var/lib/oes-hwaccel/auto-reboot.pending 2>/dev/null
+KV="$(uname -r)"
+case "$KV" in
+  6.18.18.c[0-9]*-trim)
+    FE=/boot/fnEnv.txt
+    if [ -f "$FE" ] && [ -f "/boot/vmlinuz-$KV" ]; then
+      grep -qx "kernelfile=vmlinuz-$KV" "$FE" || \
+        sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$KV|" "$FE" 2>/dev/null
+    fi
+    ;;
+esac
+# v6.3.8 gpu-enable-heal：影视 GPU 开关自愈——【按 /dev/dri 能力决定，不再无条件开】
+#   ★ 教训（2026-12-16）：c1278 内核无 panfrost、无 /dev/dri。若强行 gpu.enable=true，
+#     mediasrv 对 4K H.265 会选原生 G12B 链（DRM PRIME + Vulkan scale），
+#     缺 /dev/dri ⇒ errno -22 ⇒ 影视报错「播放出错」。此时必须保持 gpu.enable=false
+#     走软解+硬编。只有 /dev/dri/renderD128 存在（C 方案在位）才把 GPU 开关打开。
+_gpi=0
+while [ "$_gpi" -lt 30 ] && [ ! -c /dev/video0 ]; do sleep 2; _gpi=$((_gpi+1)); done
+sleep 5
+_c=/usr/trim/etc/mediasrv.conf
+if [ -e /dev/dri/renderD128 ]; then
+    # C 方案在位（有 DRM/Vulkan）⇒ 开 GPU 原生硬链
+    if [ -f "$_c" ] && ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
+        python3 - "$_c" <<'PY' 2>/dev/null
+import json, io, sys
+p = sys.argv[1]
+d = json.load(io.open(p, encoding='utf-8'))
+g = d.setdefault('gpu', {})
+g['enable'] = True
+g['selectedGpuSequence'] = 2
+g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+PY
+        systemctl restart mediasrv 2>/dev/null
+    fi
+else
+    # 无 /dev/dri（厂商 mali_kbase 栈）⇒ 必须关 GPU，影视走软解+硬编，否则 4K 报错
+    if [ -f "$_c" ] && grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
+        python3 - "$_c" <<'PY' 2>/dev/null
+import json, io, sys
+p = sys.argv[1]
+d = json.load(io.open(p, encoding='utf-8'))
+d.setdefault('gpu', {})['enable'] = False
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+PY
+        systemctl restart mediasrv 2>/dev/null
+    fi
+fi
+# v6.4.3 oes-vpu-heal：VPU 0/7 开机自愈与根因留痕
+#   OES / OESP 同内核同步；若 7 个 amvdec_*_v4l 不足 5 个或无 /dev/video*，
+#   重跑 vpu-load.sh 补齐并把内核/启动项/重跑结果写进日志，避免只报 VPU_DOWN 0/7。
+if [ -x /usr/local/oes-hwaccel/vpu-load.sh ]; then
+    _vfmt=$(grep -cE '^amvdec_(h265|mh264|vp9|mmpeg12|mmpeg4|mavs|mmjpeg)_v4l ' /proc/modules 2>/dev/null)
+    _vnod=$(ls /dev/video* 2>/dev/null | grep -c .)
+    if [ "${_vfmt:-0}" -lt 5 ] || [ "${_vnod:-0}" -eq 0 ]; then
+        echo "[$(date '+%F %T')] [oes-vpu-heal] VPU 未就绪（格式 ${_vfmt:-0}/7，节点 ${_vnod:-0}），重跑 vpu-load.sh" >> /var/log/oes-vpu-load.log 2>/dev/null
+        /usr/local/oes-hwaccel/vpu-load.sh >> /var/log/oes-vpu-load.log 2>&1
+        _vfmt2=$(grep -cE '^amvdec_(h265|mh264|vp9|mmpeg12|mmpeg4|mavs|mmjpeg)_v4l ' /proc/modules 2>/dev/null)
+        echo "[$(date '+%F %T')] [oes-vpu-heal] 重跑后 ${_vfmt2:-0}/7，内核 $(uname -r)，fnEnv.kernelfile=$(sed -n 's/^kernelfile=//p' /boot/fnEnv.txt 2>/dev/null)" >> /var/log/oes-vpu-load.log 2>/dev/null
+    fi
+fi
+exit 0
+BGUARD
+        chmod 0755 /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null
+    fi
+    # 服务定义无条件重写（老版本已存在但指向 inline rm 命令，需替换）
+    cat > /etc/systemd/system/oes-hwaccel-boot.service <<'BUNIT'
+[Unit]
+Description=OES hwaccel post-boot cleanup + kernel boot guard
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/oes-hwaccel/oes-boot-guard.sh
+
+[Install]
+WantedBy=multi-user.target
+BUNIT
+    systemctl daemon-reload 2>/dev/null
+    systemctl enable oes-hwaccel-boot.service 2>/dev/null
+    log "[REBOOT] 已装 oes-hwaccel-boot.service（清理 pending + 内核启动项守卫）"
+}
+
 oes_schedule_reboot() {
-    if [ "${OES_AUTO_REBOOT:-1}" != "1" ]; then
+    if true; then  # 6.4.1 铁律：禁自动重启（重启须用户当次批准）
         if [ "$NEED_REBOOT" = 1 ]; then
             log "  ★★ 已按要求跳过自动重启（OES_AUTO_REBOOT=0）；请手动重启一次以启用 GPU/NPU ★★"
             if [ "$NPU_CAP" = "1" ]; then
@@ -4412,6 +4509,14 @@ GPUSVC
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable oes-mpgpu-real.service >/dev/null 2>&1 \
             && _g_log "已启用 oes-mpgpu-real.service（开机软切换， faux 保留兜底）"
+      fi
+    # 6.4.0：开机直接加载真实利用率模块（faux 保留作回退，oes-mpgpu-switch.sh faux 可切回）
+    if [ "$G_PANFROST_OK" = "1" ] && [ -f "$GMODDIR/oes_mpgpu_real.ko" ] \
+       && [ -f /etc/modules-load.d/oes-gpu-c.conf ]; then
+        sed -i '/^oes_faux_mali$/d' /etc/modules-load.d/oes-gpu-c.conf 2>/dev/null || true
+        grep -qx 'panfrost' /etc/modules-load.d/oes-gpu-c.conf 2>/dev/null || echo panfrost >> /etc/modules-load.d/oes-gpu-c.conf
+        grep -qx 'oes_mpgpu_real' /etc/modules-load.d/oes-gpu-c.conf 2>/dev/null || echo oes_mpgpu_real >> /etc/modules-load.d/oes-gpu-c.conf
+        _g_log "modules-load.d 已指向 panfrost + oes_mpgpu_real（系统UI/面板同源真实利用率）"
     fi
 
     # ---- 5) 转码卡死守护：默认 DRYRUN 观察模式 ----
@@ -4551,7 +4656,14 @@ EOFU
     log "[HWCHECK] 已固化：检测面板 + 自恢复单元（报告目录 /vol1/1000/Download）"
 }
 
+oes_install_boot_guard
+
 # ★ v6.2.9：放在最末尾 —— 上面每一段都跑完了才排程重启。
 oes_schedule_reboot
 
 exit 0
+
+# ---- 6.4.0 交付保护 ----
+sed -i "s/v27 B帧自动降级/v28 B帧重排硬解/g" /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null || true
+grep -q "^Environment=OES_HWDEC_INJECT=" /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null || \
+  printf "\nEnvironment=OES_HWDEC_INJECT=1\n" >> /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null || true

@@ -740,9 +740,12 @@ def decode_scrfd(outs, w=_SCRFD_W, h=_SCRFD_H, score_keep=0.5, nms_iou=0.4):
 
 
 class _ScrfdModel(object):
-    """画布（HWC RGB uint8）-> nb 需要的 float32 **HWC** 0..255 张量。
+    """画布（HWC RGB uint8）-> det_scrfd_88.nb 输入。
 
-    ★ 必须保持 HWC（NHWC）：喂成 CHW 不报错但输出错乱（实测满图假脸）。
+    2026-12-28 修复（朋友全量相册实测 + 本机 lena 复现）：
+      det_scrfd_88.nb 与官方 det.onnx 同源，输入契约是 **uint8 RGB24（0..255，NHWC）**，
+      必须走 NpuModel.run() 的 RGB24_RAW_DATA。旧实现用 float32 + TENSOR_RAW_DATA
+      喂入不报错，但数值被错误解释，输出大量 0.8~0.9 的假脸（灌木/字幕/屏幕纹理）。
     """
 
     def __init__(self, nb_path):
@@ -750,8 +753,8 @@ class _ScrfdModel(object):
         self.nb = nb_path
 
     def run(self, canvas_rgb):
-        a = np.ascontiguousarray(np.asarray(canvas_rgb, np.float32))
-        return self.inner.run_array(a, 1)      # TENSOR_RAW_DATA, NHWC
+        a = np.ascontiguousarray(np.asarray(canvas_rgb, np.uint8))
+        return self.inner.run(a)               # RGB24_RAW_DATA, uint8 HWC
 
 
 class NpuFaceDetScrfd(object):

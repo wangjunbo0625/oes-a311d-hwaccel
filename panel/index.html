@@ -86,6 +86,17 @@
       </div>
     </div>
     <div class="card">
+      <div class="card-head"><span class="ico">NPU</span><span class="name">NPU</span></div>
+      <div class="card-body">
+        <div class="metrics"><div class="m"><span class="k">驱动</span><span class="v sm" id="npu-src">--</span></div></div>
+        <svg class="ring" viewBox="0 0 100 100">
+          <circle class="tr" cx="50" cy="50" r="42"/>
+          <circle class="br green" id="npu-bar" cx="50" cy="50" r="42" transform="rotate(-90 50 50)" stroke-dasharray="264" stroke-dashoffset="264"/>
+          <text class="ptxt" id="npu-val" x="50" y="56">--</text>
+        </svg>
+      </div>
+    </div>
+    <div class="card">
       <div class="card-head"><span class="ico">VPU</span><span class="name">VPU 硬解</span></div>
       <div class="card-body">
         <div class="metrics">
@@ -114,7 +125,7 @@
     <div class="hint" id="chk-hint" style="display:none"></div>
   </div>
 
-  <div class="foot" id="foot">GPU 频率档位 · VPU 取 /sys/class/vdec 实时帧计数 · 每 2 秒刷新</div>
+  <div class="foot" id="foot">GPU 读 /sys/class/mpgpu/utilization（与系统UI同源） · NPU 读 galcore/load · VPU 取 /sys/class/vdec 实时帧计数 · 每 2 秒刷新</div>
 </div>
 <script src="app.js"></script>
 </body>

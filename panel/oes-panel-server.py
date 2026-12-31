@@ -18,11 +18,37 @@
 
 端口默认 9099；飞牛 nginx 通过 /oes-panel-api/ 反代到本服务 /api/。
 """
-import os, re, time, json, glob, socket, threading, collections, subprocess
+import os, re, time, json, glob, socket, threading, collections, subprocess, hmac, pwd
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import socketserver
 
 PORT = int(os.environ.get('OES_PANEL_PORT', '9099'))
+# v6.4.4 安全加固：TCP 9099 默认只绑回环，不再对局域网/公网开放；
+# 公网访问请走飞牛大门（nginx /app/trim.hwaccel-a311d/panel -> unix socket），
+# 桌面总览卡片改读同源 /appui/oes-panel/status.json。
+BIND = os.environ.get('OES_PANEL_BIND', '127.0.0.1')
+PANEL_TOKEN_FILE = '/usr/local/oes-hwaccel/etc/panel.token'
+
+
+def _panel_token():
+    """本机直连口令：0600 root 可读，首次启动随机生成，升级不轮换。"""
+    try:
+        with open(PANEL_TOKEN_FILE) as f:
+            t = f.read().strip()
+            if len(t) >= 16:
+                return t
+    except Exception:
+        pass
+    try:
+        t = os.urandom(24).hex()
+        os.makedirs(os.path.dirname(PANEL_TOKEN_FILE), exist_ok=True)
+        fd = os.open(PANEL_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(t + chr(10))
+        os.chmod(PANEL_TOKEN_FILE, 0o600)
+        return t
+    except Exception:
+        return ''
 APPNAME = 'trim.hwaccel-a311d'
 APP_PREFIX = '/app/' + APPNAME + '/panel'
 APPDEST = os.environ.get('TRIM_APPDEST') or '/vol1/@appcenter/' + APPNAME
@@ -155,10 +181,36 @@ def _mpgpu_util():
         return None
 
 
+def _mpgpu_is_real():
+    """oes_mpgpu_real 在役 → /sys/class/mpgpu/utilization 是 panfrost devfreq
+    真实忙闲比（busy_time/total_time），与飞牛系统 UI 读同一份数据。"""
+    return os.path.exists('/sys/module/oes_mpgpu_real')
+
+
+GALCORE_LOAD = '/sys/kernel/debug/galcore/load'
+
+
+def read_npu():
+    """NPU 占用（%）。与飞牛系统 UI 同源：libhwinfo 对 Amlogic Vivante/ADLA NPU
+    读的就是 /sys/kernel/debug/galcore/load（格式 'load : N%'）。
+    返回 (百分比或 None, 数据源)。"""
+    try:
+        with open(GALCORE_LOAD) as _f:
+            s = _f.read()
+        m = re.search(r'load\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%', s)
+        if m:
+            return max(0.0, min(100.0, float(m.group(1)))), 'galcore-load'
+    except Exception:
+        pass
+    return None, 'none'
+
+
 def read_gpu():
     """返回 (占用%, 数据源, 当前频率Hz)
 
-    1) devfreq 有 busy_time → 真占用（panfrost 模式）
+    1) devfreq 有 busy_time → 真占用（内核直接暴露 busy_time 的情况）
+    1b) oes_mpgpu_real 在役 → 读 /sys/class/mpgpu/utilization（panfrost devfreq
+        真实忙闲比，飞牛系统 UI 同源，保证两处显示一致）
     2) 厂商 mali_kbase：优先 /sys/class/mpgpu/utilization（真占用，OESP 走这条）
     3) 都没有则退回「频率档位占比」= cur_freq / 最高 OPP
     """
@@ -171,6 +223,12 @@ def read_gpu():
         except Exception:
             pass
     hz = _gpu_cur_hz()
+    # ★ A311D 现役：oes_mpgpu_real 把 panfrost devfreq 的真实忙闲比汇总到
+    #   /sys/class/mpgpu/utilization —— 与飞牛系统 UI 读的是同一个文件。
+    if _mpgpu_is_real():
+        u = _mpgpu_util()
+        if u is not None:
+            return round(u, 1), 'mpgpu-devfreq', hz
     # ★ OESP（无 /dev/dri、只有 /dev/mali0）：读厂商 mpgpu 真实利用率
     if _mali_bound():
         u = _mpgpu_util()
@@ -411,7 +469,12 @@ def _publish_www(payload):
         tmp = WWW_JSON + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(payload, f, separators=(',', ':'))
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, 0o640)
+        try:
+            _gid = pwd.getpwnam('www-data').pw_gid
+            os.chown(tmp, 0, _gid)
+        except Exception:
+            pass
         os.replace(tmp, WWW_JSON)
     except Exception:
         pass
@@ -422,9 +485,11 @@ def _publish_full():
     三个采样分支都调它，避免漏改某个 continue 分支导致前端拿不到 gpu。"""
     try:
         _g, _gs, _ghz = read_gpu()
+        _np, _nps = read_npu()
         _pl = read_vpu()
         _pl.update(gpu=round(_g, 1), gpu_src=_gs,
-                   gpu_mhz=round(_ghz / 1000000) if _ghz else 0)
+                   gpu_mhz=round(_ghz / 1000000) if _ghz else 0,
+                   npu=(round(_np, 1) if _np is not None else None), npu_src=_nps)
     except Exception:
         _pl = read_vpu()
     # v6.2.6: 每个采样周期追加一个负载点（三个分支都走这里，空闲/异常也会留痕，
@@ -575,6 +640,7 @@ def read_vpu():
 # ---------------------------------------------------------------- 汇总
 def status():
     g, gsrc, ghz = read_gpu()
+    n, nsrc = read_npu()
     _v = read_vpu()
     _v['hist'] = list(_vpu_load_hist)      # v6.2.6: 直连 /api/status 也带历史
     return {
@@ -582,6 +648,7 @@ def status():
         'temp': read_temp(),
         'mem': read_mem(),
         'gpu': g, 'gpu_src': gsrc, 'gpu_mhz': round(ghz / 1000000) if ghz else 0,
+        'npu': (round(n, 1) if n is not None else None), 'npu_src': nsrc,
         'vpu': _v,
         'ts': int(time.time()),
     }
@@ -676,12 +743,41 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _is_unix(self):
+        try:
+            return not self.client_address
+        except Exception:
+            return False
+
+    def _same_origin(self):
+        o = (self.headers.get('Origin') or '').rstrip('/')
+        return o in ('http://127.0.0.1:%d' % PORT, 'http://localhost:%d' % PORT,
+                     'https://127.0.0.1:%d' % PORT, 'https://localhost:%d' % PORT)
+
+    def _authorized(self):
+        # unix socket 通道经飞牛 nginx 反代，受飞牛登录态保护；
+        # TCP 回环通道必须带本机口令或本机同源 Origin，杜绝跨站/局域网无鉴权调用。
+        if self._is_unix():
+            return True
+        tok = _panel_token()
+        got = self.headers.get('X-OES-Token') or ''
+        if tok and got and hmac.compare_digest(got, tok):
+            return True
+        if self.headers.get('Origin'):
+            return self._same_origin()
+        return False
+
     def _cors(self):
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Headers', '*')
+        if self._is_unix() or self._same_origin():
+            o = self.headers.get('Origin')
+            if o:
+                self.send_header('Access-Control-Allow-Origin', o)
+                self.send_header('Vary', 'Origin')
         self.send_header('Cache-Control', 'no-store')
 
     def do_OPTIONS(self):
+        if not self._authorized():
+            self.send_response(403); self.end_headers(); return
         self.send_response(204)
         self._cors()
         self.send_header('Content-Length', '0')
@@ -705,6 +801,8 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if not self._authorized():
+            self.send_response(403); self.end_headers(); return
         p = self._norm()
         # GitHub Releases 版本检查
         if p == '/api/update/check':
@@ -778,6 +876,8 @@ class H(BaseHTTPRequestHandler):
 
 
     def do_POST(self):
+        if not self._authorized():
+            self.send_response(403); self.end_headers(); return
         p = self._norm()
         if p == '/api/hwcheck/run':
             if _check_state['running']:
@@ -837,11 +937,19 @@ if __name__ == '__main__':
         except OSError:
             pass
         usrv = UnixThreadingHTTPServer(APP_SOCK, H)
-        _os.chmod(APP_SOCK, 0o666)
+        try:
+            _os.chown(APP_SOCK, 0, pwd.getpwnam('www-data').pw_gid)
+        except Exception:
+            pass
+        _os.chmod(APP_SOCK, 0o660)
         threading.Thread(target=usrv.serve_forever, daemon=True).start()
         print('hwaccel panel gateway socket ready:', APP_SOCK, flush=True)
     except Exception as e:
         print('unix socket unavailable:', e, flush=True)
-    srv = DualStackServer(('::', PORT), H)
-    print('hwaccel panel listening on ::%d' % PORT, flush=True)
+    if BIND in ('::', '0.0.0.0', ''):
+        srv = DualStackServer(('::', PORT), H)
+    else:
+        srv = ThreadingHTTPServer((BIND, PORT), H)
+    srv.daemon_threads = True
+    print('hwaccel panel listening on %s:%d' % (BIND, PORT), flush=True)
     srv.serve_forever()

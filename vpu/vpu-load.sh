@@ -102,6 +102,8 @@ done
 if [ -n "$_miss" ]; then
     log "缺失模块:$_miss"
     log "已加载 $(grep -c . /proc/modules) 个模块, 设备节点 $_n"
+    log "诊断: 内核=$(uname -r) fnEnv.kernelfile=$(sed -n 's/^kernelfile=//p' /boot/fnEnv.txt 2>/dev/null) 厂商驱动目录=$( [ -d "/lib/modules/$(uname -r)/updates/trim/amlogic-gx-vendor-drivers" ] && echo 在位 || echo 缺失 ) codec_io=$(grep -q '^oes_codec_io ' /proc/modules && echo 在线 || echo 未加载) vpu=$(grep -q '^vpu ' /proc/modules && echo 在线 || echo 未加载)"
+    dmesg 2>/dev/null | grep -iE 'oes-codec-io|vpu|amvdec|codec_io|vermagic|disagrees|probe' | tail -10 | sed 's/^/  dmesg: /' >> "$LOG"
     exit 1
 fi
 

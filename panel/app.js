@@ -21,6 +21,9 @@
     txt('mem-used', d.mem.used_gb + ' GB');
     setRing('gpu-bar', 'gpu-val', d.gpu, Math.round(d.gpu) + '%');
     txt('gpu-mhz', d.gpu_mhz ? (d.gpu_mhz + ' MHz') : (d.gpu_src || '-'));
+    var npu = (d.npu == null) ? null : d.npu;
+    setRing('npu-bar', 'npu-val', npu == null ? 0 : npu, npu == null ? '--' : (Math.round(npu) + '%'));
+    txt('npu-src', npu == null ? '不可用' : (d.npu_src || 'galcore'));
     var v = d.vpu || {};
     var load = v.load || 0;
     setRing('vpu-bar', 'vpu-val', load, Math.round(load) + '%');
@@ -31,7 +34,7 @@
       txt('vpu-codec', '空闲');
       txt('vpu-fps', '0 fps');
     }
-    txt('foot', 'GPU ' + (d.gpu_mhz ? d.gpu_mhz + 'MHz' : '-') + ' · VPU ' + (v.active ? '硬解中' : '空闲') + ' · 每 2 秒刷新');
+    txt('foot', 'GPU ' + (d.gpu_mhz ? d.gpu_mhz + 'MHz' : '-') + ' · NPU ' + (npu == null ? '-' : Math.round(npu) + '%') + ' · VPU ' + (v.active ? '硬解中' : '空闲') + ' · 每 2 秒刷新');
   }
 
   function fetchStatus() {

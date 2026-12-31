@@ -2,20 +2,16 @@
    作用：1) GPU 卡片的占用环改成「左右对半」：左半圈 = GPU，右半圈 = VPU；
         2) 新增「VPU」页签（详细数据）。
    不再新增总览卡片（原生总览正好两行八格，多一张会把 NPU 挤出去）。
-   数据：http://<host>:9099/api/status（IPv6 自动补方括号）。
+   数据：同源 /appui/oes-panel/status.json（v6.4.4：不再直连 9099，公网可用）。
    依赖：模块作用域内的 React(L)、jsx(R)、环形(Kn)。
    ==================================================================== */
-var OesVpuBase = () => {
-  // 浏览器对 IPv6 会给出 `[::1]`（自带方括号）或 `::1` 两种形态，统一先剥再补
-  var h = (location.hostname || `127.0.0.1`).replace(/^\[/, ``).replace(/\]$/, ``);
-  return h.indexOf(`:`) >= 0 ? `http://[` + h + `]:9099` : `http://` + h + `:9099`;
-};
+var OesVpuBase = () => ``;
 var OesVpuUseData = () => {
   var [e, t] = (0, L.useState)({ load: 0, fps: 0, active: !1, codec: ``, w: 0, h: 0, channels: 0 });
   (0, L.useEffect)(() => {
     var n = !0;
     var a = () => {
-      fetch(OesVpuBase() + `/api/status`, { cache: `no-store` })
+      fetch(`/appui/oes-panel/status.json`, { cache: `no-store` })
         .then(r => r.ok ? r.json() : Promise.reject())
         .then(d => d.vpu || d)
         .then(d => { n && d && typeof d.load === `number` && t(d) })

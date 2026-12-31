@@ -13,7 +13,10 @@ ExecStartPre=/bin/sh -c 'for i in $$(seq 1 90); do mount | grep -q " /vol1 " && 
 ExecStartPre=-/bin/rm -f /vol1/@appcenter/trim.hwaccel-a311d/app.sock
 ExecStart=/usr/bin/python3 /usr/local/oes-hwaccel/panel/oes-panel-server.py
 Environment=OES_PANEL_PORT=9099
+Environment=OES_PANEL_BIND=127.0.0.1
 Environment=OES_PANEL_WEB=/usr/local/oes-hwaccel/panel
+NoNewPrivileges=yes
+ProtectHome=yes
 # 面板只是状态展示，崩了必须自愈（否则应用中心显示「未启动」且没有打开按钮）
 Restart=always
 RestartSec=3
