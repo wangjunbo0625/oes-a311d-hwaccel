@@ -24,7 +24,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，**用电脑网页版应用中心选「手动安装」**装（不要用手机 App，见下方红字）。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.4.2（2026-12-28）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.4.4（2026-12-31）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -32,6 +32,7 @@
 |---|---|---|
 | VPU 解码 | 11 种格式共用一个入口：HEVC、H.264、VP9、VC-1、AVS2、AVS1、MJPEG、MPEG-1/2/4、H.264 MVC | `bin/oes-vdec.py`，纯 Python ctypes，一套状态机覆盖全格式 |
 | VPU 编码 | H.264 1080p 约 36fps，支持多路并发；HEVC 1080p 8bit 源帧零拷贝 **77.8fps（600 帧长跑 79.4fps，超官方 60fps，Wave420L）** | 自研 `oes_venc_m2m` v5.1.0 源帧零拷贝（OUTPUT 队列 dmabuf 物理地址直传 Wave420L）+ 用户态守护进程 |
+| 相册视频转码 | 1080p / 720p 两档全硬件：硬解 → GPU 缩放 → 硬编，不落 CPU、零拷贝 | `lib/oes_hdr_fix.so` 桥接：滤镜只留 setparams，取帧口直接拿解码 dma-buf；同尺寸 mmap 直通，不同尺寸交 panvk compute 双线性缩放后交编码器 |
 | NPU | 相册人脸检测与识别，单次推理 5.7～5.9ms | galcore 6.4.6 适配 6.18 的电源与内存模型 |
 | GPU | Mali-G52：Panfrost + `/dev/dri`，GLES3.1 Compute；GPU 旋转+缩放 37ms、HDR 33³ LUT 14.95ms/帧（误差 1 LSB）；OpenCL 3.0：1080p tonemap 4.9ms、4K 缩到 1080p 3.3ms | panfrost 开源栈 + `libMali.so`/rusticl 双路径，安装自动部署 |
 | 前端 | 资源管理页显示 GPU/VPU、状态面板含 GPU/NPU/VPU（GPU 与飞牛系统 UI 同源读 panfrost devfreq 真实忙闲比，NPU 与系统 UI 同源读 galcore/load）、硬件全通检测、检查更新 | 运行时注入，不改原厂文件；面板走 unix socket |
@@ -43,6 +44,7 @@
 - 1080p 硬编已全面超过原厂：HEVC 8bit 源帧零拷贝 77.8fps（600 帧长跑 79.4fps，官方 60fps），
   H.264 约 36fps（官方 30fps）。4K50 转 1080p30 可实时；编码端不再是 4K50 转码的瓶颈。
 - 一条 ffmpeg 串起硬解加硬编会报 `-EINVAL`，得走 `oes-transcode` 的三段式。
+- 相册视频 1080p / 720p 两档完整出片（7 片 ts、390 帧）：1080p 走解码 dma-buf 直通，720p 走 Mali GPU 双线性缩放 + 硬编，一轮约 8 秒，缩放失败 0 次。
 
 ## 边界
 
@@ -57,7 +59,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 | JPEG 编码 | 官方有独立硬件编码器；/dev/jpegenc 节点在位但接入暂缓（32MB 独立保留区方案曾引发反复硬重启，已回退到稳定 DTB），八项验收 7/8 |
 | HEVC 10bit 编码 | 编码器只收 8bit 输入，QWRT 也一样 |
 | 杜比视界显示 | 解码和 RPU 元数据透传都在（与 QWRT 同源），但 eFuse 没有 DV 授权、hdmi-tx 也是关的，板卡级限制。能做的是剥掉 RPU/EL 解基础层，见[杜比视界取证](docs/杜比视界-反编译取证.md) |
-| Vulkan / 应用层 GLES | panfrost + `/dev/dri` 已启用：EGL/GLES3.1 计算、GPU 旋转/缩放、HDR LUT 均实测通过；OpenCL 3.0 亦可用；panvk v7 的 `scale_vulkan` 滤镜链不可用（影视内置转码受原厂闭源链路限制）。见[GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
+| Vulkan / 应用层 GLES | panfrost + `/dev/dri` 已启用：EGL/GLES3.1 计算、GPU 旋转/缩放、HDR LUT、相册零拷贝缩放（VkBuffer 导入 dma-buf + compute）均实测通过；OpenCL 3.0 亦可用；通用 `scale_vulkan` 滤镜链在 panvk v7 上仍不可用（影视内置转码受原厂闭源链路限制），相册链路已绕开它。见[GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md)、[相册视频零拷贝链路](docs/相册视频零拷贝链路.md) |
 | RealVideo 解码 | 芯片缺专用微码，厂商不公开新源码。接口源码随包交付了，但没法实际解码 |
 
 ### 跑起来要注意
@@ -68,6 +70,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 - 相册 NPU 人脸检测：v6.4.1 起改为 uint8 RGB24 喂入（修复大量假脸）；v6.4.2 已重导 `det_scrfd_88.nb`（conf 三头 fl=15/max=1.0），贴顶消失、分数即真实置信度（与 ORT 误差 ~1e-3）。
 - VPU JPEG 解码（`/dev/video26`）在 c1278 上会触发 `vdec_set_dmabuf_type` oops 导致进程卡死，v6.4.1 起 `OES_JPEG_VPU` 默认 0（关闭接管）；要实验再显式设 `OES_JPEG_VPU=1`。
 - 影视转码的 8bit H.264 原生硬解（v6.3.7 起）**默认开启**：Amlogic v4l2m2m 解码器不支持 B 帧（驱动级上限），注入层会解析 H.264 NAL 的 slice_type，检测到 B 帧就把该会话自动切回软解、硬编照常，所以长片不再撞 40 秒 worker 超时。无 B 帧流走「硬解+硬编」，有 B 帧流走「软解+硬编」；需要强制关硬解时把 mediasrv drop-in 里的 `OES_HWDEC_INJECT=0` 设回去再重启 mediasrv。
+- 相册视频转码（v6.4.4 起）**默认走全硬件零拷贝链路**：1080p 档解码 dma-buf 直通，720p 档交 Mali GPU 双线性缩放后再硬编；需退回旧软件路径时把 mediasrv drop-in 里的 `OES_G12B_SCALE` 改为非 `bridge` 值（如 `off`）再重启 mediasrv。GPU 首次计算会触发一次驱动页错误，程序内已用预热门控吸收；媒体服务日志里偶见单条 panfrost js fault 不影响出片。
 
 ### 硬件覆盖情况
 
@@ -82,14 +85,14 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 | 音频硬解 | 未接入 | 音频用 CPU 转码就够了 |
 | 硬件加密 | 未接入 | NAS 场景用不上 |
 | JPEG 编码 | 不做 | 官方有独立硬件编码器，但对 NAS 无实用价值，已结案 |
-| Vulkan / 应用层 GLES | GLES/EGL 计算可用；Vulkan 缩放滤镜链不可用 | panfrost `/dev/dri` 在位，GPU 计算/旋转/缩放/HDR LUT 均实测；影视内置 `scale_vulkan` 属原厂闭源缺陷 |
+| Vulkan / 应用层 GLES | GLES/EGL 与 Vulkan 计算可用 | panfrost `/dev/dri` 在位，GPU 计算/旋转/缩放/HDR LUT 均实测；相册 GPU 缩放走 VkBuffer 导入 dma-buf + compute；影视内置 `scale_vulkan` 属原厂闭源缺陷 |
 | AV1 / H.266 / AVS3 / RealVideo | 不可用 | 芯片缺微码 |
 | HDMI 输出 | 不可用 | 板卡禁用 |
 
 说白了，NAS 上用得上的硬件加速基本都覆盖了。没覆盖的那些，要么是芯片不支持，要么接了也没有实际收益。
 对照 A311D 官方数据手册 Rev.08 §2.2，官方承诺的硬编指标（H.264 1080p30、H.265 1080p60）
 均已达到或超过：H.264 实测 36fps，H.265 源帧零拷贝 77.8fps（600 帧长跑 79.4fps）；
-`/dev/dri` 图形栈（panfrost）已就位，GPU 旋转/缩放/HDR 调色/通用算力均实测通过。
+`/dev/dri` 图形栈（panfrost）已就位，GPU 旋转/缩放/HDR 调色/通用算力均实测通过，相册视频的 GPU 缩放在 v6.4.4 补上。
 目前未兑现只剩：JPEG 硬编（硬件在位、接入暂缓——32MB 独立保留区方案曾引发反复硬重启，已回退）；
 以及原厂闭源的影视内置 `scale_vulkan` 转码链（服务器硬解链 `oes-transcode` 正常）。
 后面主要是跟着飞牛升级做维护——前端注入和库替换容易被系统升级冲掉，而不是继续加功能。
@@ -175,6 +178,15 @@ make -f Kbuild KERNEL_DIR=/lib/modules/$(uname -r)/build \
      KCFLAGS="-isystem $(gcc -print-file-name=include)" -j4
 ```
 
+媒体桥接层 `lib/oes_hdr_fix.so`（相册视频零拷贝链路，用户态 Vulkan 计算）：
+
+```bash
+cd src && gcc -shared -fPIC -O2 -Wall -I. -I./vkinc -o ../lib/oes_hdr_fix.so \
+  oes_hdr_fix.c oes_lut3d.c oes_lut3d_gpu.c oes_tm.c -ldl -lm -l:libvulkan.so.1
+```
+
+Vulkan 头文件随仓库放在 `src/vkinc/`；运行时只需系统 `libvulkan.so.1` 与 panfrost ICD。做法与三个驱动坑见 [相册视频零拷贝链路](docs/相册视频零拷贝链路.md)。
+
 ## 验证
 
 ```bash
@@ -196,13 +208,15 @@ ffprobe /tmp/t.hevc
 
 ## 版本
 
-118 个交付版本，2026-09-29 到 2026-12-28。按代折叠，默认展开最近一代。
+120 个交付版本，2026-09-29 到 2026-12-31。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.4.2</b>（2026-11-28 ~ 12-28）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固 / HEVC 零拷贝正门 / GPU·NPU 真实占用 / 相册 NPU 检测修复 / 时钟死锁修复</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.4.4</b>（2026-11-28 ~ 12-31）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层 / B帧智能降级 / G12B 长稳加固 / HEVC 零拷贝正门 / GPU·NPU 真实占用 / 相册 NPU 检测修复 / 时钟死锁修复 / 同内核自动适配 / 安全加固 / 相册零拷贝</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.4.4** | 12-31 | 相册视频打通「VPU 硬解 → Mali-G52 GPU 缩放 → VPU 硬编」全硬件零拷贝：1080p 档解码 dma-buf 直通、720p 档 panvk compute 双线性缩放（VkBuffer 导入 dma-buf，绕开 FFmpeg hwcontext_vulkan 的 timeline 缺陷）；预热门控吸收 panvk 首次提交页错误、导入缓存常驻复用；同包安全加固：面板 9099 默认只监听回环 + 本机口令、unix socket 与状态文件收紧 0660/0640、编码节点恢复 0600 / GPU·NPU 节点 0660、去掉数据盘未签名 .ko 兜底 |
+| **v6.4.3** | 12-29 | OES/OESP 同内核自动适配：SOC_SAFE 泛化（带/不带风扇各批次）+ DTB 宽松校验 + ABI 逐模块判定/现场重编 + `[VPU][诊断]` 根因输出 + `oes-vpu-heal` 开机自愈，修同内核机装出 `VPU_DOWN 0/7`；鸣谢 @597283911、@gulugulupao |
 | **v6.4.2** | 12-28 | 重导 `det_scrfd_88.nb`：conf 三输出头统一 `fl=15 / max=1.0`，修复 stride-16/32 置信度截顶，人脸分数恢复真实值（lena NPU 0.6640 vs ORT 0.6632），移除 0.4999→0.70 临时抬升；`oes_clkfix` 1.1.0：notifier 只 schedule_work、workqueue 异步纠正 mux，彻底移除 hifi_pll 引用锁定，修复 `fix_notifier_cb` 时钟死锁/30s 硬复位 |
 | **v6.4.1** | 12-28 | 相册 NPU 人脸检测修复：`_ScrfdModel.run()` 由 float32 改为 **uint8 RGB24** 喂入（旧版输出错乱、灌木/字幕出几十上百假脸）；`decode_scrfd()` 修复 `det_scrfd_88.nb` stride-16/32 conf 在 int16 下饱和 0.49998 导致中/小脸漏检（贴顶值恢复 0.70）；VPU JPEG 默认关闭（`OES_JPEG_VPU=0`）且 `patch()` 补开关判断，避免 `/dev/video26` `vdec_set_dmabuf_type` oops 卡死 |
 | **v6.4.0** | 12-28 | GPU/NPU 占用口径统一：`oes_mpgpu_real.ko` 读 panfrost devfreq 真实忙闲比，飞牛系统 UI 与 OES 面板同源一致（转码不再误报 100%，实测 GPU 满载 0→100%、停载回落、转码时 10~17%）；面板新增 NPU 卡片（galcore/load，与系统 UI 同源）；同步现役 v28 B帧重排硬解 + patch10 10bit NV21M + HEVC 零拷贝 v5.1.0；修复旧包覆盖回旧版漏洞；安装回调禁自动重启、禁改 fnEnv/DTB；VP9 P0/P2 4K60 跑绿（300 帧 70.4/66.8fps）；回退 32MB JPEG DTB 消除反复硬重启 |
@@ -286,6 +300,7 @@ ffprobe /tmp/t.hevc
 | [docs/QWRT-解包取证与微码矩阵.md](docs/QWRT-解包取证与微码矩阵.md) | 硬解码边界的一手取证 |
 | [docs/杜比视界-反编译取证.md](docs/杜比视界-反编译取证.md) | DV 能力与显示限制取证 |
 | [docs/GPU-OpenCL-排障与libMali方案.md](docs/GPU-OpenCL-排障与libMali方案.md) | GPU 栈排障与方案 |
+| [docs/相册视频零拷贝链路.md](docs/相册视频零拷贝链路.md) | 相册硬解 → GPU 缩放 → 硬编链路的做法、编译与限制 |
 | [docs/编解码实测数据.md](docs/编解码实测数据.md) | 全量实测数据 |
 
 `packaging/` 里有一份能用的 `manifest` 和参数化打包脚本 `pack.sh`。

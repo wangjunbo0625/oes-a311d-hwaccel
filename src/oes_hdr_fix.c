@@ -56,6 +56,16 @@
 #include <ctype.h>
 #include <time.h>    /* ★ time()：缺了会隐式声明成返回 int，64 位下截断 ⇒ 过期判断失真 */
 #include <dlfcn.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <pthread.h>
+#include <vulkan/vulkan.h>
+#include "scale_spv.h"
 
 /* ★ v2.0（2026-10-12）：自研 NEON HDR10→SDR 内核（PQ 域）
  *   滤镜图不再做色调映射，只做缩放并把 10bit 保持到末端；
@@ -1493,11 +1503,218 @@ static char *hdr_rewrite_complex(const char *filters, int use_tmx)
     return out;
 }
 
+
+/* ===================================================================
+ * ★ v6.4.5 候选（2026-12-31）：G12B 相册链零拷贝硬件中间缩放
+ *
+ * 现场：mediasrv 0.8.45 G12B 单链
+ *   setparams=...,hwmap=mode=read+direct,format=vulkan,
+ *   scale_vulkan=w=W:h=H:transpose=none:format=nv12:scaler=bilinear,
+ *   format=vulkan
+ * panvk v7 内部创建外部信号量返回 VK_ERROR_INVALID_EXTERNAL_HANDLE
+ * ⇒ avfilter_graph_config rc=-542398533 ⇒ 相册「系统内部错误」。
+ *
+ * 零拷贝路线（OES_G12B_SCALE=zero，默认）：
+ *   保留 hwmap（v4l2m2m 解码帧 → DRM_PRIME DMA-buf fd 直通，无拷贝），
+ *   仅把目标从 vulkan 换成 drm_prime，再用 Amlogic GE2D 硬件缩放，
+ *   输出 nv12 直通 VPU 硬编(h264_v4l2m2m)。无 CPU 缩放、无 hwdownload。
+ *
+ * 开关 OES_G12B_SCALE：
+ *   zero / 空  零拷贝 hwmap→drm_prime + ge2d   （默认）
+ *   vk-ext     原链仅补 external_memory=1      （12-31 已实测不通）
+ *   0 / off    关闭改写（一键回滚）
+ * =================================================================== */
+static volatile int g_g12b_hwscale_active = 0;
+static int g_g12b_target_w = 0, g_g12b_target_h = 0;
+static int g12b_bridge_enabled(void);
+/* v6.4.4：G12B 直通/缩放默认开启（OES_G12B_SCALE 未设或为空 = bridge）；
+   probe 仅取帧打印布局，zero/vk-ext/0/off 保留为调试或回滚档。 */
+static int g12b_sink_want_drm(void)
+{
+    const char *e = getenv("OES_G12B_SCALE");
+    const char *m = (e && *e) ? e : "bridge";
+    return (!strcmp(m, "probe") || !strcmp(m, "bridge")) ? 1 : 0;
+}
+static void *g_g12b_pixfmt_sink_obj = NULL;
+
+static char *g12b_hwscale_rewrite(const char *filters) {
+    const char *e = getenv("OES_G12B_SCALE");
+    const char *p, *qe;
+    const char *mode = (e && *e) ? e : "bridge";
+    char w[16] = "0", h[16] = "0";
+    char out[HB_MAX];
+    int olen = 0, has_hwmap = 0, has_sv = 0, done_sv = 0;
+
+    if (!filters) return NULL;
+    if (!strcmp(mode, "0") || !strcmp(mode, "off")) return NULL;
+    if (strcmp(mode, "zero") && strcmp(mode, "vk-ext") && strcmp(mode, "probe") && strcmp(mode, "bridge")) return NULL;
+    if (graph_is_complex(filters)) return NULL;
+    if (!strstr(filters, "scale_vulkan") || !strstr(filters, "hwmap=")) return NULL;
+
+    for (p = filters; (p = next_seg(p, &qe)) != NULL; ) {
+        const char *v;
+        if (seg_is(p, qe, "scale_vulkan")) {
+            has_sv = 1;
+            if ((v = seg_find_value(p, qe - p, "w"))) copy_val(v, w, sizeof w);
+            if ((v = seg_find_value(p, qe - p, "h"))) copy_val(v, h, sizeof h);
+        } else if (seg_is(p, qe, "hwmap")) {
+            has_hwmap = 1;
+        }
+        p = qe;
+    }
+    if (!has_sv || !has_hwmap || w[0] == '0' || h[0] == '0') return NULL;
+
+    /* vk-ext：保留飞牛原生链，只给 scale_vulkan 补 external_memory=1（已于 12-31 实测不通） */
+    if (!strcmp(mode, "vk-ext")) {
+        olen = 0;
+        out[0] = 0;
+        for (p = filters; (p = next_seg(p, &qe)) != NULL; ) {
+            size_t n = (size_t)(qe - p);
+            int add = seg_is(p, qe, "scale_vulkan") &&
+                      !strstr(p, "external_memory=");
+            if (olen + (int)n + 24 >= HB_MAX) return NULL;
+            if (olen) out[olen++] = ',';
+            memcpy(out + olen, p, n);
+            olen += (int)n;
+            if (add) {
+                int k = snprintf(out + olen, HB_MAX - olen, ":external_memory=1");
+                if (k <= 0 || k >= HB_MAX - olen) return NULL;
+                olen += k;
+            }
+            out[olen] = 0;
+            p = qe;
+        }
+        if (hb_debug())
+            fprintf(stderr, "[oes_hdr_fix] G12B vk-ext ORIG: %s\n"
+                            "[oes_hdr_fix] G12B vk-ext NEW : %s\n", filters, out);
+        return strdup(out);
+    }
+
+    /* probe：G12B 单链只保留 setparams，让解码帧以 DRM_PRIME 直通 buffersink，
+     * 由取帧口探针打印 dma-buf 布局（不改变像素、不做任何缩放）。 */
+    if (!strcmp(mode, "probe") || !strcmp(mode, "bridge")) {
+        out[0] = 0; olen = 0;
+        for (p = filters; (p = next_seg(p, &qe)) != NULL; ) {
+            if (seg_is(p, qe, "setparams")) {
+                size_t n = (size_t)(qe - p);
+                if (olen + (int)n + 2 >= HB_MAX) return NULL;
+                if (olen) out[olen++] = ',';
+                memcpy(out + olen, p, n);
+                olen += (int)n;
+                out[olen] = 0;
+            }
+            p = qe;
+        }
+        if (!out[0]) return NULL;
+        if (strstr(out, "vulkan") || strstr(out, "hwmap") ||
+            strstr(out, "scale_vulkan") || strstr(out, ",scale=")) return NULL;
+        if (!strcmp(mode, "bridge")) {
+            g_g12b_target_w = atoi(w);
+            g_g12b_target_h = atoi(h);
+        }
+        g_g12b_hwscale_active = 1;
+        if (hb_debug())
+            fprintf(stderr, "[oes_hdr_fix] G12B probe ORIG: %s\n"
+                            "[oes_hdr_fix] G12B probe NEW : %s\n", filters, out);
+        return strdup(out);
+    }
+
+    /* zero：逐段改写，保留 setparams 与 hwmap 的零拷贝映射，仅换目标格式与缩放器 */
+    out[0] = 0;
+    for (p = filters; (p = next_seg(p, &qe)) != NULL; ) {
+        int n;
+        if (seg_is(p, qe, "scale_vulkan")) {
+            /* GE2D 硬件缩放，use_dma=0 用 dma_heap 分配硬件输出帧 */
+            if (olen + 160 >= HB_MAX) return NULL;
+            n = snprintf(out + olen, HB_MAX - olen,
+                         "%sge2d=w=%s:h=%s:use_dma=0:dma_heap=default_cma_region",
+                         olen ? "," : "", w, h);
+            if (n <= 0 || n >= HB_MAX - olen) return NULL;
+            olen += n;
+            done_sv = 1;
+        } else if (seg_is(p, qe, "format")) {
+            /* scale_vulkan 之前的 format=vulkan 是 hwmap 目标，改 drm_prime 保持零拷贝；
+             * 之后的 format=vulkan 是滤镜链输出，改 nv12 供编码端使用 */
+            const char *v = done_sv ? "format=nv12" : "format=drm_prime";
+            n = (int)strlen(v);
+            if (olen + n + 2 >= HB_MAX) return NULL;
+            if (olen) out[olen++] = ',';
+            memcpy(out + olen, v, (size_t)n);
+            olen += n;
+        } else if (seg_is(p, qe, "hwmap") || seg_is(p, qe, "setparams")) {
+            n = (int)(qe - p);
+            if (olen + n + 2 >= HB_MAX) return NULL;
+            if (olen) out[olen++] = ',';
+            memcpy(out + olen, p, (size_t)n);
+            olen += n;
+        }
+        /* 其他段（如 transpose 独立段）一律丢弃，避免破坏新链 */
+        p = qe;
+    }
+    out[olen] = 0;
+    if (strstr(out, "scale_vulkan") || strstr(out, "format=vulkan") ||
+        strstr(out, "hwdownload") || strstr(out, ",scale=")) return NULL;
+    g_g12b_hwscale_active = 1;
+    if (hb_debug())
+        fprintf(stderr, "[oes_hdr_fix] G12B zero ORIG: %s\n"
+                        "[oes_hdr_fix] G12B zero NEW : %s\n", filters, out);
+    return strdup(out);
+}
+
+/* GE2D 输出 nv12，buffersink 的 pix_fmts 必须在 av_opt_set_bin 当场改成 nv12：
+ * 到 avfilter_graph_config 阶段再改会报 "not a runtime option"。 */
+typedef int (*g12b_opt_set_bin_fn)(void *, const char *, const void *, int, int);
+static g12b_opt_set_bin_fn real_g12b_opt_set_bin;
+
+static int g12b_find_pixfmt(const char *want) {
+    const char *(*getname)(int) = (const char *(*)(int))dlsym(RTLD_DEFAULT, "av_get_pix_fmt_name");
+    int i;
+    if (!getname) return -1;
+    for (i = 0; i < 400; i++) {
+        const char *n = getname(i);
+        if (n && !strcmp(n, want)) return i;
+    }
+    return -1;
+}
+
+int av_opt_set_bin(void *obj, const char *name, const void *val, int size, int search_flags) {
+    if (!real_g12b_opt_set_bin)
+        real_g12b_opt_set_bin = (g12b_opt_set_bin_fn)dlsym(RTLD_NEXT, "av_opt_set_bin");
+    if (!real_g12b_opt_set_bin) return -1;
+    if (obj && name && !strcmp(name, "pix_fmts") && val && size >= 4) {
+        g_g12b_pixfmt_sink_obj = obj;
+        /* mediasrv 在 avfilter_graph_parse_ptr 之前设置 buffersink pix_fmts={vulkan(190)}；
+         * 只要见到 vulkan 约束就当场改为 nv12(23)，图配置之后已不能再改。
+         * 非 G12B 链不会设置 vulkan 约束，故不影响既有 HDR/OpenCL 链。 */
+        if (size == 4) {
+            int vk = g12b_find_pixfmt("vulkan");
+            int got = -1;
+            memcpy(&got, val, 4);
+            if (vk >= 0 && got == vk) {
+                int want = g12b_find_pixfmt(g12b_sink_want_drm() ? "drm_prime" : "nv12");
+                if (want >= 0) {
+                    int r = real_g12b_opt_set_bin(obj, name, &want, 4, search_flags);
+                    if (hb_debug())
+                        fprintf(stderr, "[oes_hdr_fix] G12B zero pix_fmts vk=%d->%d inline rc=%d\n",
+                                got, want, r);
+                    return r;
+                }
+            }
+        }
+        if (hb_debug())
+            fprintf(stderr, "[oes_hdr_fix] G12B zero pix_fmts seen active=%d size=%d\n",
+                    g_g12b_hwscale_active, size);
+    }
+    return real_g12b_opt_set_bin(obj, name, val, size, search_flags);
+}
 /* 统一入口：先单链，再复杂图 */
 static char *hb_rewrite_dispatch(const char *filters, int use_tmx)
 {
-    char *r = hdr_rewrite(filters, use_tmx);
+    char *r = g12b_hwscale_rewrite(filters);
 
+    if (r)
+        return r;
+    r = hdr_rewrite(filters, use_tmx);
     if (r)
         return r;
     return hdr_rewrite_complex(filters, use_tmx);
@@ -1555,6 +1772,14 @@ int avfilter_graph_parse(void *graph, const char *filters,
 
 int avfilter_graph_config(void *graph, void *log_ctx) {
     if (!real_config) real_config = (config_fn)dlsym(RTLD_NEXT, "avfilter_graph_config");
+    if (g_g12b_hwscale_active) {
+        g_g12b_hwscale_active = 0;
+        if (g_g12b_pixfmt_sink_obj && real_g12b_opt_set_bin) {
+            int want = g12b_find_pixfmt(g12b_sink_want_drm() ? "drm_prime" : "nv12");
+            if (want >= 0)
+                real_g12b_opt_set_bin(g_g12b_pixfmt_sink_obj, "pix_fmts", &want, 4, 1);
+        }
+    }
     int r = real_config(graph, log_ctx);
     if (r < 0 && hb_debug())
         fprintf(stderr, "[oes_hdr_fix] avfilter_graph_config rc=%d\n", r);
@@ -1656,6 +1881,62 @@ int avcodec_open2(void *avctx, const void *codec, void **opts) {
         }
     }
 
+    /* ★ 2026-12-31 bridge 诊断：编码器 ctx 的 pix_fmt / hw_frames_ctx 现场（不改行为） */
+    if (codec && codec_name_sane(codec) &&
+        (!real_codec_is_encoder || real_codec_is_encoder(codec)) &&
+        ((const struct min_codec *)codec)->type == 0) {
+        const char *nmx = ((const struct min_codec *)codec)->name;
+
+        if (nmx && strstr(nmx, "v4l2m2m")) {
+            int pf = *(int *)((char *)avctx + 136);
+            void *hf = *(void **)((char *)avctx + 552);
+            int ffmt = -1, swfmt = -1, fw = -1, fh = -1;
+
+            if (hf) {
+                unsigned char *hd = *(unsigned char **)((char *)hf + 8);
+
+                if (hd) {
+                    ffmt = *(int *)(hd + 60);
+                    swfmt = *(int *)(hd + 64);
+                    fw = *(int *)(hd + 68);
+                    fh = *(int *)(hd + 72);
+                }
+            }
+            fprintf(stderr, "[oes_hdr_fix] bridge diag open2 enc=%s ctx=%p pix_fmt=%d hw_frames=%p ffmt=%d swfmt=%d %dx%d\n",
+                    nmx, avctx, pf, hf, ffmt, swfmt, fw, fh);
+        }
+    }
+
+    /* ★ 2026-12-31 bridge 修正：G12B 编码器被 mediasrv 预置成 pix_fmt=VULKAN + hw_frames(DRM_PRIME)，
+     * 而桥交来的帧是软 NV12。open2 前按「软 nv12 编码器」改回：pix_fmt=nv12、释放 hw_frames_ctx。
+     * 与 12-27 的 oes_hwenc_redirect_g12b 先例一致（它在 open2 前做同样两件事）。 */
+    if (codec && codec_name_sane(codec) &&
+        (!real_codec_is_encoder || real_codec_is_encoder(codec)) &&
+        ((const struct min_codec *)codec)->type == 0 &&
+        g12b_bridge_enabled()) {
+        const char *nmc = ((const struct min_codec *)codec)->name;
+
+        if (nmc && strstr(nmc, "v4l2m2m")) {
+            int nv = g12b_find_pixfmt("nv12");
+            int *pfc = (int *)((char *)avctx + 136);
+            void **hfc = (void **)((char *)avctx + 552);
+
+            if (nv >= 0) {
+                if (hfc && *hfc) {
+                    void (*bunref)(void **) =
+                        (void (*)(void **))dlsym(RTLD_DEFAULT, "av_buffer_unref");
+
+                    if (bunref) {
+                        bunref(hfc);
+                        fprintf(stderr, "[oes_hdr_fix] bridge fix: hw_frames_ctx released (was %p)\n", *hfc);
+                    }
+                }
+                *pfc = nv;
+                fprintf(stderr, "[oes_hdr_fix] bridge fix: enc=%s pix_fmt->%d hw_frames->NULL\n",
+                        nmc, nv);
+            }
+        }
+    }
     r = real_avcodec_open2(avctx, codec, opts);
     n_open++;
 
@@ -2070,6 +2351,1046 @@ static unsigned long      g_sp_ok, g_sp_ng, g_sp_eagain, g_sp_eof, g_sp_other;
 static double             g_sp_last_ok, g_sp_dt_ok;
 static unsigned long      g_sp_ok_pairs;
 
+/* ===================================================================
+ * ★ v6.4.5-probe（2026-12-31）：G12B 解码帧 DMA-BUF 布局探针
+ *   OES_G12B_SCALE=probe 时，图只保留 setparams（解码帧 DRM_PRIME 直通
+ *   buffersink），取帧口打印 AVDRMFrameDescriptor 全字段后原样返回，
+ *   不改像素、不调用任何缩放。仅隔离测试用。
+ * =================================================================== */
+typedef struct { int fd; size_t size; uint64_t format_modifier; } g12b_obj_t;
+typedef struct { int object_index; ptrdiff_t offset; ptrdiff_t pitch; } g12b_plane_t;
+typedef struct { uint32_t format; int nb_planes; g12b_plane_t planes[4]; } g12b_layer_t;
+typedef struct {
+    int nb_objects; g12b_obj_t objects[4];
+    int nb_layers; g12b_layer_t layers[4];
+} g12b_desc_t;
+
+static int g12b_probe_mode(void)
+{
+    const char *e = getenv("OES_G12B_SCALE");
+    return (e && !strcmp(e, "probe")) ? 1 : 0;
+}
+
+static void g12b_probe_dump(void *frame)
+{
+    struct tm_frame_min *f = (struct tm_frame_min *)frame;
+    static int n;
+    int drm;
+    g12b_desc_t *d;
+    int i, j;
+
+    if (!g12b_probe_mode() || !f || n >= 6) return;
+    drm = g12b_find_pixfmt("drm_prime");
+    if (f->format != drm) {
+        fprintf(stderr, "[oes_hdr_fix] G12B probe frame#%d fmt=%d (drm=%d) %dx%d ls0=%d ls1=%d d0=%p d1=%p\n",
+                n, f->format, drm, f->width, f->height, f->linesize[0], f->linesize[1],
+                (void *)f->data[0], (void *)f->data[1]);
+        n++;
+        return;
+    }
+    d = (g12b_desc_t *)f->data[0];
+    if (!d) return;
+    fprintf(stderr, "[oes_hdr_fix] G12B probe frame#%d DRM_PRIME %dx%d ls0=%d ls1=%d nb_objects=%d nb_layers=%d\n",
+            n, f->width, f->height, f->linesize[0], f->linesize[1],
+            d->nb_objects, d->nb_layers);
+    for (i = 0; i < d->nb_objects && i < 4; i++)
+        fprintf(stderr, "[oes_hdr_fix] G12B probe   obj[%d] fd=%d size=%zu modifier=0x%llx\n",
+                i, d->objects[i].fd, d->objects[i].size,
+                (unsigned long long)d->objects[i].format_modifier);
+    for (i = 0; i < d->nb_layers && i < 4; i++) {
+        fprintf(stderr, "[oes_hdr_fix] G12B probe   layer[%d] fourcc=0x%08x nb_planes=%d\n",
+                i, (unsigned)d->layers[i].format, d->layers[i].nb_planes);
+        for (j = 0; j < d->layers[i].nb_planes && j < 4; j++)
+            fprintf(stderr, "[oes_hdr_fix] G12B probe     plane[%d] obj=%d offset=%lld pitch=%lld\n",
+                    j, d->layers[i].planes[j].object_index,
+                    (long long)d->layers[i].planes[j].offset,
+                    (long long)d->layers[i].planes[j].pitch);
+    }
+    n++;
+}
+
+/* ===================================================================
+ * ★ bridge（2026-12-31）：DRM_PRIME 硬解帧 → NV12 软件帧（同尺寸直通，零拷贝桥 v1）
+ *   只接受 2026-12-31 探针实测布局：1 层 2 平面 NV12（0x3231564e）linear、
+ *   Y/UV 两块独立 dma-buf、offset 0 可寻址；mmap 后直接当 NV12 AVFrame 的
+ *   data[0]/data[1]，不拷贝、不缩放、不过 Vulkan。
+ *   av_frame_clone 持有原帧引用，保证 V4L2 解码 buffer 在编码完成前不被复用；
+ *   AVBufferRef 释放回调里 munmap 两块映射并释放该引用。
+ *   任何不符 ⇒ 保持原帧不动（宁可失败，不换坏）。
+ * =================================================================== */
+struct g12b_frame_bufs {
+    unsigned char *data[8];        /* 0 */
+    int linesize[8];               /* 64 */
+    unsigned char **extended_data; /* 96 */
+    int width, height;             /* 104,108 */
+    int nb_samples;                /* 112 */
+    int format;                    /* 116 */
+    int pict_type;                 /* 120 */
+    int sar_num, sar_den;          /* 124 */
+    int64_t pts;                   /* 136 */
+    int64_t pkt_dts;               /* 144 */
+    int tb_num, tb_den;            /* 152 */
+    int quality;                   /* 160 */
+    int _pad0;
+    void *opaque;                  /* 168 */
+    int repeat_pict;               /* 176 */
+    int sample_rate;               /* 180 */
+    void *buf[8];                  /* 184: AVFrame.buf（ffmpeg 8.1.1） */
+};
+_Static_assert(offsetof(struct g12b_frame_bufs, buf) == 184, "AVFrame.buf offset");
+
+typedef void *(*g12b_fclone_fn)(const void *);
+typedef void *(*g12b_bcreate_fn)(unsigned char *, size_t,
+                                 void (*)(void *, unsigned char *), void *, int);
+typedef void (*g12b_bunref_fn)(void *);
+static g12b_fclone_fn gb_fclone;
+static g12b_bcreate_fn gb_bcreate;
+static g12b_bunref_fn gb_bunref;
+static int gb_sym;
+
+struct g12b_bridge_ctx {
+    void *ymap, *uvmap;
+    size_t ysize, uvsize;
+    void *hold;
+};
+static unsigned long gb_frames, gb_bytes, gb_fail;
+
+static void g12b_bridge_free(void *opaque, unsigned char *data)
+{
+    struct g12b_bridge_ctx *c = (struct g12b_bridge_ctx *)opaque;
+
+    (void)data;
+    if (!c) return;
+    if (c->ymap && c->ymap != MAP_FAILED) munmap(c->ymap, c->ysize);
+    if (c->uvmap && c->uvmap != MAP_FAILED) munmap(c->uvmap, c->uvsize);
+    if (c->hold && tm_free) tm_free(&c->hold);
+    free(c);
+}
+
+static int g12b_bridge_enabled(void)
+{
+    const char *e = getenv("OES_G12B_SCALE");
+    const char *m = (e && *e) ? e : "bridge";
+
+    return !strcmp(m, "bridge") ? 1 : 0;
+}
+
+static int g12b_bridge_syms(void)
+{
+    if (gb_sym) return gb_sym > 0;
+    tm_syms();
+    gb_fclone = (g12b_fclone_fn)dlsym(RTLD_DEFAULT, "av_frame_clone");
+    gb_bcreate = (g12b_bcreate_fn)dlsym(RTLD_DEFAULT, "av_buffer_create");
+    gb_bunref = (g12b_bunref_fn)dlsym(RTLD_DEFAULT, "av_buffer_unref");
+    gb_sym = (gb_fclone && gb_bcreate && gb_bunref && tm_alloc && tm_free &&
+              tm_unref && tm_moveref) ? 1 : -1;
+    if (gb_sym < 0)
+        fprintf(stderr, "[oes_hdr_fix] bridge: libavutil 符号缺失\n");
+    return gb_sym > 0;
+}
+
+/* ===================================================================
+ * ★ v6.4.5（2026-12-31）：G12B GPU 硬件缩放（panvk 25.0.7，VkBuffer 存储缓冲计算）
+ *   输入：解码帧两块 linear NV12 dma-buf（Y 1920x1088、UV 1920x544，pitch==width），
+ *         VK_EXT_external_memory_dma_buf 导入为 VkBuffer（SSBO），不做 VkImage。
+ *   计算：自研 GLSL compute（scale_y/scale_uv，双线性，按字节打包读写）写入
+ *         主机可见 VkBuffer（设备本地+主机可见+一致内存，panvk 唯一内存类型）。
+ *   输出：同一块映射内存直接包成 NV12 AVFrame 交硬编，不经过 CPU 缩放、不拷贝。
+ *   同步：vkQueueSubmit + vkWaitForFences（不建任何信号量，绕开 25.0.7 的
+ *         timeline/export 缺陷）；每帧同步完成后才返回，输出缓冲池按帧复用。
+ * =================================================================== */
+struct g12b_scale_blk {
+    VkBuffer y, uv;
+    VkDeviceMemory ym, uvm;
+    unsigned char *yptr, *uvptr;
+    VkDeviceSize ysz, uvsz;
+    int w, h;
+    int in_use;
+};
+
+struct g12b_scale_ctx {
+    struct g12b_scale_blk *blk;
+};
+
+#define G12B_SCALE_POOL 8
+#define G12B_IMPORT_CACHE 64
+
+/* 源 dmabuf 导入缓存：panvk 25.0.7 反复导入/销毁 dma-buf 会周期性触发 GPU 页错误
+   （独立压测 vk_scale_loop：每帧导入+销毁 ⇒ 平均每 2 帧 1 次 js fault；导入一次常驻复用
+   ⇒ 300 帧仅启动那 1 次）。解码器缓冲池固定 ≤32 个，按 (inode,size) 缓存导入结果，
+   常驻到进程退出不再销毁。 */
+struct g12b_import_ent {
+    unsigned long long ino;
+    VkDeviceSize size;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+};
+
+struct g12b_vk_state {
+    int state;                      /* 0 未初始化, 1 可用, -1 不可用 */
+    VkInstance inst;
+    VkPhysicalDevice pd;
+    VkDevice dev;
+    VkQueue q;
+    uint32_t qf;
+    VkCommandPool cp;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline py, puv;
+    VkShaderModule my, muv;
+    VkDescriptorPool dpool;
+    VkDescriptorSet dsets[2];
+    PFN_vkGetMemoryFdPropertiesKHR getfdprop;
+    struct g12b_scale_blk pool[G12B_SCALE_POOL];
+    int npool;
+    struct g12b_import_ent icache[G12B_IMPORT_CACHE];
+    int nicache;
+    int ready_logged;
+};
+
+static struct g12b_vk_state g_vk;
+static pthread_mutex_t g_vk_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_sc_frames, g_sc_fail;
+static int g_sc_fail_logs;
+
+static int g_vk_memidx(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits)
+{
+    uint32_t i;
+
+    for (i = 0; i < mp->memoryTypeCount; i++)
+        if (bits & (1u << i)) return (int)i;
+    return -1;
+}
+
+static int g_vk_make_import(struct g12b_vk_state *s, VkDeviceSize size, int fd,
+                            VkBuffer *buf, VkDeviceMemory *mem)
+{
+    VkBufferCreateInfo bi;
+    VkExternalMemoryBufferCreateInfo ebi;
+    VkMemoryRequirements mr;
+    VkMemoryFdPropertiesKHR fp;
+    VkMemoryAllocateInfo ai;
+    VkImportMemoryFdInfoKHR imp;
+    VkResult r;
+    int mt;
+
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    memset(&ebi, 0, sizeof(ebi));
+    ebi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    bi.pNext = &ebi;
+    r = vkCreateBuffer(s->dev, &bi, NULL, buf);
+    if (r != VK_SUCCESS) return -1;
+    vkGetBufferMemoryRequirements(s->dev, *buf, &mr);
+    if (mr.size > size) {
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -2;
+    }
+    memset(&fp, 0, sizeof(fp));
+    fp.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+    r = s->getfdprop(s->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fp);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -3;
+    }
+    /* bits 来自 fd 属性与缓冲需求；panvk 只有 mem[0]，取交集第一个可用位 */
+    mt = -1;
+    {
+        uint32_t i;
+        for (i = 0; i < 32; i++)
+            if ((mr.memoryTypeBits & fp.memoryTypeBits) & (1u << i)) {
+                mt = (int)i;
+                break;
+            }
+        if (mt < 0) {
+            vkDestroyBuffer(s->dev, *buf, NULL);
+            return -4;
+        }
+    }
+    memset(&imp, 0, sizeof(imp));
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    imp.fd = fd;
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.pNext = &imp;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = (uint32_t)mt;
+    r = vkAllocateMemory(s->dev, &ai, NULL, mem);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -5;
+    }
+    r = vkBindBufferMemory(s->dev, *buf, *mem, 0);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(s->dev, *mem, NULL);
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -6;
+    }
+    return 0;
+}
+
+static int g_vk_make_out(struct g12b_vk_state *s, VkDeviceSize size,
+                         VkBuffer *buf, VkDeviceMemory *mem, unsigned char **ptr)
+{
+    VkBufferCreateInfo bi;
+    VkMemoryRequirements mr;
+    VkMemoryAllocateInfo ai;
+    VkResult r;
+    int mt;
+
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    r = vkCreateBuffer(s->dev, &bi, NULL, buf);
+    if (r != VK_SUCCESS) return -1;
+    vkGetBufferMemoryRequirements(s->dev, *buf, &mr);
+    mt = -1;
+    {
+        VkPhysicalDeviceMemoryProperties mp;
+        uint32_t i;
+        int pick = -1;
+        vkGetPhysicalDeviceMemoryProperties(s->pd, &mp);
+        for (i = 0; i < mp.memoryTypeCount; i++)
+            if ((mr.memoryTypeBits & (1u << i)) &&
+                (mp.memoryTypes[i].propertyFlags &
+                 (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                pick = (int)i;
+                break;
+            }
+        if (pick < 0) {
+            vkDestroyBuffer(s->dev, *buf, NULL);
+            return -2;
+        }
+        memset(&ai, 0, sizeof(ai));
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = (uint32_t)pick;
+    }
+    r = vkAllocateMemory(s->dev, &ai, NULL, mem);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -3;
+    }
+    r = vkBindBufferMemory(s->dev, *buf, *mem, 0);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(s->dev, *mem, NULL);
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -4;
+    }
+    r = vkMapMemory(s->dev, *mem, 0, VK_WHOLE_SIZE, 0, (void **)ptr);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(s->dev, *mem, NULL);
+        vkDestroyBuffer(s->dev, *buf, NULL);
+        return -5;
+    }
+    return 0;
+}
+
+/* 见 g12b_import_ent 注释：按 (inode,size) 缓存源 dmabuf 的导入结果，常驻复用。
+   返回 0 成功；负值失败（-100 fstat 失败，-101 dup 失败，其余为导入错误码）。
+   *is_temp=1 表示缓存已满走临时导入，调用方用完必须销毁。 */
+static int g_vk_import_cached(struct g12b_vk_state *s, int fd, VkDeviceSize size,
+                              VkBuffer *buf, VkDeviceMemory *mem, int *is_temp)
+{
+    struct stat st;
+    int i, f, mt;
+
+    *is_temp = 0;
+    if (fstat(fd, &st) != 0) return -100;
+    for (i = 0; i < s->nicache; i++) {
+        if (s->icache[i].ino == (unsigned long long)st.st_ino &&
+            s->icache[i].size == size) {
+            *buf = s->icache[i].buf;
+            *mem = s->icache[i].mem;
+            return 0;
+        }
+    }
+    f = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (f < 0) return -101;
+    mt = g_vk_make_import(s, size, f, buf, mem);
+    if (mt) {
+        close(f);   /* 导入失败 fd 未转移，归我们关（vk_fail_test 实证） */
+        return mt;
+    }
+    /* 成功：f 已被 panvk 接管关闭 */
+    if (s->nicache < G12B_IMPORT_CACHE) {
+        s->icache[s->nicache].ino = (unsigned long long)st.st_ino;
+        s->icache[s->nicache].size = size;
+        s->icache[s->nicache].buf = *buf;
+        s->icache[s->nicache].mem = *mem;
+        s->nicache++;
+        if (hb_debug())
+            fprintf(stderr, "[oes_hdr_fix] scale: 导入缓存新增 #%d ino=%llu size=%llu\n",
+                    s->nicache, (unsigned long long)st.st_ino, (unsigned long long)size);
+        return 0;
+    }
+    *is_temp = 1;
+    return 0;
+}
+
+static int g12b_floor_i(float v)
+{
+    int i = (int)v;
+    return (v < (float)i) ? i - 1 : i;
+}
+
+/* 预热自检：panvk 25.0.7 进程内第一次计算提交会触发 GPU 页错误（js fault
+   DATA_INVALID_FAULT）且该次无输出；之后所有提交正常（vk_scale_test / vk_scale_loop
+   反复实证）。这里用 64x32 -> 32x16 的小图跑一次同样的双内核 dispatch 并校验 Y 输出，
+   不对就重试（最多 8 次），把首次故障吸收在预热里，正式帧不受污染。 */
+static int g_vk_warmup(struct g12b_vk_state *s)
+{
+    const int w = 64, h = 32, tw = 32, th = 16;
+    VkBuffer sy = VK_NULL_HANDLE, suv = VK_NULL_HANDLE, dy = VK_NULL_HANDLE, duv = VK_NULL_HANDLE;
+    VkDeviceMemory msy = VK_NULL_HANDLE, msuv = VK_NULL_HANDLE, mdy = VK_NULL_HANDLE, mduv = VK_NULL_HANDLE;
+    unsigned char *psy = NULL, *psuv = NULL, *pdy = NULL, *pduv = NULL;
+    VkDescriptorBufferInfo dbi[4];
+    VkWriteDescriptorSet wds[4];
+    VkBufferMemoryBarrier bmb[2];
+    VkCommandBufferBeginInfo cbi;
+    VkSubmitInfo si;
+    uint32_t pc[4];
+    int attempt, i, x, y, ok = 0;
+    VkResult r;
+
+    if (g_vk_make_out(s, (VkDeviceSize)w * h, &sy, &msy, &psy) ||
+        g_vk_make_out(s, (VkDeviceSize)w * (h / 2), &suv, &msuv, &psuv) ||
+        g_vk_make_out(s, (VkDeviceSize)tw * th, &dy, &mdy, &pdy) ||
+        g_vk_make_out(s, (VkDeviceSize)tw * (th / 2), &duv, &mduv, &pduv)) {
+        ok = 1;   /* 预热资源都建不出来就不拦路，按原行为继续 */
+        goto done;
+    }
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) psy[y * w + x] = (unsigned char)((x * 3 + y * 5 + 7) & 0xff);
+    for (y = 0; y < h / 2; y++)
+        for (x = 0; x < w; x++) psuv[y * w + x] = (unsigned char)((x * 7 + y * 11 + 3) & 0xff);
+
+    dbi[0].buffer = sy; dbi[0].offset = 0; dbi[0].range = VK_WHOLE_SIZE;
+    dbi[1].buffer = dy; dbi[1].offset = 0; dbi[1].range = VK_WHOLE_SIZE;
+    dbi[2].buffer = suv; dbi[2].offset = 0; dbi[2].range = VK_WHOLE_SIZE;
+    dbi[3].buffer = duv; dbi[3].offset = 0; dbi[3].range = VK_WHOLE_SIZE;
+    memset(wds, 0, sizeof(wds));
+    for (i = 0; i < 4; i++) {
+        wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = (i < 2) ? s->dsets[0] : s->dsets[1];
+        wds[i].dstBinding = (uint32_t)((i < 2) ? i : i - 2);
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(s->dev, 4, wds, 0, NULL);
+    pc[0] = (uint32_t)w; pc[1] = (uint32_t)h; pc[2] = (uint32_t)tw; pc[3] = (uint32_t)th;
+
+    for (attempt = 0; attempt < 8 && !ok; attempt++) {
+        memset(pdy, 0, (size_t)tw * th);
+        memset(pduv, 0, (size_t)tw * (th / 2));
+        vkResetCommandBuffer(s->cmd, 0);
+        memset(&cbi, 0, sizeof(cbi));
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkBeginCommandBuffer(s->cmd, &cbi);
+        vkCmdBindPipeline(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->py);
+        vkCmdBindDescriptorSets(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &s->dsets[0], 0, NULL);
+        vkCmdPushConstants(s->cmd, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+        vkCmdDispatch(s->cmd, ((uint32_t)(tw / 4) + 63u) / 64u, (uint32_t)th, 1);
+        vkCmdBindPipeline(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->puv);
+        vkCmdBindDescriptorSets(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &s->dsets[1], 0, NULL);
+        vkCmdPushConstants(s->cmd, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+        vkCmdDispatch(s->cmd, ((uint32_t)(tw / 4) + 63u) / 64u, (uint32_t)(th / 2), 1);
+        memset(bmb, 0, sizeof(bmb));
+        for (i = 0; i < 2; i++) {
+            bmb[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            bmb[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            bmb[i].dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            bmb[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bmb[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bmb[i].buffer = i ? duv : dy;
+            bmb[i].offset = 0;
+            bmb[i].size = VK_WHOLE_SIZE;
+        }
+        vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, NULL, 2, bmb, 0, NULL);
+        vkEndCommandBuffer(s->cmd);
+        vkResetFences(s->dev, 1, &s->fence);
+        memset(&si, 0, sizeof(si));
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s->cmd;
+        r = vkQueueSubmit(s->q, 1, &si, s->fence);
+        if (r != VK_SUCCESS) continue;
+        r = vkWaitForFences(s->dev, 1, &s->fence, VK_TRUE, 5000000000ULL);
+        if (r != VK_SUCCESS) continue;
+        ok = 1;
+        for (y = 0; y < th && ok; y++) {
+            for (x = 0; x < tw; x++) {
+                float fx = (float)w / (float)tw, fy = (float)h / (float)th;
+                float sx = ((float)x + 0.5f) * fx - 0.5f;
+                float syf = ((float)y + 0.5f) * fy - 0.5f;
+                int x0 = g12b_floor_i(sx), y0 = g12b_floor_i(syf);
+                float ax = sx - (float)x0, ay = syf - (float)y0;
+                int x1 = x0 + 1, y1 = y0 + 1, want, got;
+                float v;
+
+                if (x0 < 0) x0 = 0;
+                if (x1 < 0) x1 = 0;
+                if (x0 > w - 1) x0 = w - 1;
+                if (x1 > w - 1) x1 = w - 1;
+                if (y0 < 0) y0 = 0;
+                if (y1 < 0) y1 = 0;
+                if (y0 > h - 1) y0 = h - 1;
+                if (y1 > h - 1) y1 = h - 1;
+                v = (psy[y0 * w + x0] * (1.0f - ax) + psy[y0 * w + x1] * ax) * (1.0f - ay) +
+                    (psy[y1 * w + x0] * (1.0f - ax) + psy[y1 * w + x1] * ax) * ay;
+                want = (int)(v + 0.5f);
+                if (want > 255) want = 255;
+                got = pdy[y * tw + x];
+                if (want - got > 2 || got - want > 2) { ok = 0; break; }
+            }
+        }
+        if (ok && hb_debug())
+            fprintf(stderr, "[oes_hdr_fix] scale: 预热自检通过（第 %d 次）\n", attempt + 1);
+    }
+    if (!ok) fprintf(stderr, "[oes_hdr_fix] scale: 预热自检 8 次均未通过\n");
+done:
+    if (sy) { vkDestroyBuffer(s->dev, sy, NULL); vkFreeMemory(s->dev, msy, NULL); }
+    if (suv) { vkDestroyBuffer(s->dev, suv, NULL); vkFreeMemory(s->dev, msuv, NULL); }
+    if (dy) { vkDestroyBuffer(s->dev, dy, NULL); vkFreeMemory(s->dev, mdy, NULL); }
+    if (duv) { vkDestroyBuffer(s->dev, duv, NULL); vkFreeMemory(s->dev, mduv, NULL); }
+    return ok ? 0 : -1;
+}
+
+static int g_vk_init(void)
+{
+
+    VkApplicationInfo app;
+    VkInstanceCreateInfo ici;
+    VkPhysicalDevice pd;
+    uint32_t n = 1;
+    VkPhysicalDeviceProperties props;
+    VkQueueFamilyProperties qf[4];
+    uint32_t nq = 4;
+    const char *dext[2];
+    VkDeviceQueueCreateInfo qci;
+    VkDeviceCreateInfo dci;
+    float prio = 1.0f;
+    VkResult r;
+    VkShaderModuleCreateInfo smi;
+    VkDescriptorSetLayoutBinding binds[2];
+    VkDescriptorSetLayoutCreateInfo dli;
+    VkPushConstantRange pcr;
+    VkPipelineLayoutCreateInfo pli;
+    VkComputePipelineCreateInfo cpi;
+    VkDescriptorPoolSize dps;
+    VkDescriptorPoolCreateInfo dpi;
+    VkDescriptorSetLayout dsla[2];
+    VkDescriptorSetAllocateInfo dsai;
+    VkCommandPoolCreateInfo cpci;
+    VkCommandBufferAllocateInfo cbai;
+    VkFenceCreateInfo fci;
+
+    if (g_vk.state) return g_vk.state > 0 ? 0 : -1;
+    g_vk.state = -1;
+    memset(&app, 0, sizeof(app));
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "oes_g12b_scale";
+    app.apiVersion = VK_API_VERSION_1_2;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    r = vkCreateInstance(&ici, NULL, &g_vk.inst);
+    if (r != VK_SUCCESS) goto bad;
+    pd = VK_NULL_HANDLE;
+    r = vkEnumeratePhysicalDevices(g_vk.inst, &n, &pd);
+    if (r != VK_SUCCESS || n == 0 || pd == VK_NULL_HANDLE) goto bad;
+    g_vk.pd = pd;
+    vkGetPhysicalDeviceProperties(pd, &props);
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qf);
+    g_vk.qf = 0;
+    if (nq == 0 || !(qf[0].queueFlags & VK_QUEUE_COMPUTE_BIT)) goto bad;
+    dext[0] = "VK_KHR_external_memory_fd";
+    dext[1] = "VK_EXT_external_memory_dma_buf";
+    memset(&qci, 0, sizeof(qci));
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = g_vk.qf;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = 2;
+    dci.ppEnabledExtensionNames = dext;
+    r = vkCreateDevice(pd, &dci, NULL, &g_vk.dev);
+    if (r != VK_SUCCESS) goto bad;
+    vkGetDeviceQueue(g_vk.dev, g_vk.qf, 0, &g_vk.q);
+    g_vk.getfdprop = (PFN_vkGetMemoryFdPropertiesKHR)
+        vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryFdPropertiesKHR");
+    if (!g_vk.getfdprop) goto bad;
+
+    memset(&smi, 0, sizeof(smi));
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = sizeof(g_scale_y_spv);
+    smi.pCode = g_scale_y_spv;
+    if ((r = vkCreateShaderModule(g_vk.dev, &smi, NULL, &g_vk.my)) != VK_SUCCESS) goto bad;
+    smi.codeSize = sizeof(g_scale_uv_spv);
+    smi.pCode = g_scale_uv_spv;
+    if ((r = vkCreateShaderModule(g_vk.dev, &smi, NULL, &g_vk.muv)) != VK_SUCCESS) goto bad;
+
+    memset(binds, 0, sizeof(binds));
+    binds[0].binding = 0;
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[0].descriptorCount = 1;
+    binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[1].binding = 1;
+    binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[1].descriptorCount = 1;
+    binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    memset(&dli, 0, sizeof(dli));
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 2;
+    dli.pBindings = binds;
+    if ((r = vkCreateDescriptorSetLayout(g_vk.dev, &dli, NULL, &g_vk.dsl)) != VK_SUCCESS) goto bad;
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = 16;
+    memset(&pli, 0, sizeof(pli));
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_vk.dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pcr;
+    if ((r = vkCreatePipelineLayout(g_vk.dev, &pli, NULL, &g_vk.pl)) != VK_SUCCESS) goto bad;
+
+    memset(&cpi, 0, sizeof(cpi));
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.pName = "main";
+    cpi.stage.module = g_vk.my;
+    cpi.layout = g_vk.pl;
+    if ((r = vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_vk.py)) != VK_SUCCESS) goto bad;
+    cpi.stage.module = g_vk.muv;
+    if ((r = vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_vk.puv)) != VK_SUCCESS) goto bad;
+
+    dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    dps.descriptorCount = 4;
+    memset(&dpi, 0, sizeof(dpi));
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 2;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &dps;
+    if ((r = vkCreateDescriptorPool(g_vk.dev, &dpi, NULL, &g_vk.dpool)) != VK_SUCCESS) goto bad;
+    dsla[0] = g_vk.dsl;
+    dsla[1] = g_vk.dsl;
+    memset(&dsai, 0, sizeof(dsai));
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = g_vk.dpool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = dsla;
+    if ((r = vkAllocateDescriptorSets(g_vk.dev, &dsai, g_vk.dsets)) != VK_SUCCESS) goto bad;
+    if (!g_vk.dsets[0] || !g_vk.dsets[1]) goto bad;
+
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = g_vk.qf;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    if ((r = vkCreateCommandPool(g_vk.dev, &cpci, NULL, &g_vk.cp)) != VK_SUCCESS) goto bad;
+    memset(&cbai, 0, sizeof(cbai));
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = g_vk.cp;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if ((r = vkAllocateCommandBuffers(g_vk.dev, &cbai, &g_vk.cmd)) != VK_SUCCESS) goto bad;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if ((r = vkCreateFence(g_vk.dev, &fci, NULL, &g_vk.fence)) != VK_SUCCESS) goto bad;
+
+    g_vk.state = 1;
+    if (g_vk_warmup(&g_vk) != 0) {
+        g_vk.state = -1;
+        return -1;
+    }
+    if (!g_vk.ready_logged) {
+        g_vk.ready_logged = 1;
+        fprintf(stderr, "[oes_hdr_fix] scale: GPU 初始化成功 device=%s api=%u.%u\n",
+                props.deviceName, VK_VERSION_MAJOR(props.apiVersion),
+                VK_VERSION_MINOR(props.apiVersion));
+    }
+    return 0;
+bad:
+    fprintf(stderr, "[oes_hdr_fix] scale: GPU 初始化失败（rk=%d）\n", (int)r);
+    g_vk.state = -1;
+    return -1;
+}
+
+static struct g12b_scale_blk *g_vk_blk_get(struct g12b_vk_state *s, int w, int h)
+{
+    int i;
+    struct g12b_scale_blk *b = NULL;
+    VkDeviceSize ysz = (VkDeviceSize)w * (VkDeviceSize)h;
+    VkDeviceSize uvsz = ysz / 2;
+
+    for (i = 0; i < s->npool; i++)
+        if (!s->pool[i].in_use && s->pool[i].w == w && s->pool[i].h == h) {
+            b = &s->pool[i];
+            break;
+        }
+    if (!b) {
+        if (s->npool >= G12B_SCALE_POOL) return NULL;
+        b = &s->pool[s->npool];
+        memset(b, 0, sizeof(*b));
+        if (g_vk_make_out(s, ysz, &b->y, &b->ym, &b->yptr) ||
+            g_vk_make_out(s, uvsz, &b->uv, &b->uvm, &b->uvptr)) {
+            if (b->y) {
+                if (b->ym) vkFreeMemory(s->dev, b->ym, NULL);
+                vkDestroyBuffer(s->dev, b->y, NULL);
+            }
+            memset(b, 0, sizeof(*b));
+            return NULL;
+        }
+        b->w = w;
+        b->h = h;
+        b->ysz = ysz;
+        b->uvsz = uvsz;
+        s->npool++;
+    }
+    b->in_use = 1;
+    return b;
+}
+
+static void g12b_scale_free_cb(void *opaque, unsigned char *data)
+{
+    struct g12b_scale_ctx *c = (struct g12b_scale_ctx *)opaque;
+
+    (void)data;
+    if (!c) return;
+    if (c->blk) c->blk->in_use = 0;
+    free(c);
+}
+
+static void g12b_gpu_fail(const char *why, int a, int b)
+{
+    if (g_sc_fail_logs++ < 5)
+        fprintf(stderr, "[oes_hdr_fix] scale: 失败(%s %d/%d) 保持原帧\n", why, a, b);
+    g_sc_fail++;
+}
+
+/* panvk 25.0.7 的 dma-buf 导入语义（实测 vk_fd_test / vk_fail_test）：
+   - 导入成功：vkAllocateMemory 立即接管并关闭传入的 fd（Vulkan 规范：成功后所有权转移）；
+   - 导入失败：fd 保持打开（所有权未转移，规范要求调用者自己关）。
+   所以每个解码帧都先 dup 副本传给 panvk：成功时它自己关副本，失败时我们关副本；
+   绝不能把 AVDRM 描述符里的原 fd 直接传进去（否则解码帧的 dmabuf fd 被它关掉，
+   后续 av_frame_unref 会把复用了同一 fd 号的编码器 /dev/video0 一起关掉）。 */
+static void g12b_gpu_scale(void *frame, int w, int h, int tw, int th)
+{
+    struct tm_frame_min *f = (struct tm_frame_min *)frame;
+    g12b_desc_t *d;
+    int oy, ou, mt, nv, i;
+    int fd_y, fd_uv;
+    int temp_y = 0, temp_uv = 0;
+    size_t sy, su;
+    long long oy_off, ou_off, py, pu;
+    struct g12b_scale_blk *blk = NULL;
+    VkBuffer by = VK_NULL_HANDLE, buv = VK_NULL_HANDLE;
+    VkDeviceMemory my = VK_NULL_HANDLE, muv = VK_NULL_HANDLE;
+    VkDescriptorBufferInfo dbi[4];
+    VkWriteDescriptorSet wds[4];
+    VkCommandBufferBeginInfo cbi;
+    VkBufferMemoryBarrier bmb[2];
+    VkSubmitInfo si;
+    VkResult r;
+    uint32_t pc[4];
+    void *nf = NULL, *ref = NULL;
+    struct g12b_scale_ctx *sctx = NULL;
+
+    if (!frame) return;
+    d = (g12b_desc_t *)f->data[0];
+    if (!d || d->nb_objects < 2 || d->nb_layers < 1) return;
+    if (d->layers[0].format != 0x3231564eu || d->layers[0].nb_planes != 2) return;
+    oy = d->layers[0].planes[0].object_index;
+    ou = d->layers[0].planes[1].object_index;
+    if (oy < 0 || ou < 0 || oy >= d->nb_objects || ou >= d->nb_objects || oy == ou) return;
+    if (d->objects[oy].format_modifier || d->objects[ou].format_modifier) return;
+    fd_y = d->objects[oy].fd; fd_uv = d->objects[ou].fd;
+    sy = d->objects[oy].size; su = d->objects[ou].size;
+    oy_off = (long long)d->layers[0].planes[0].offset;
+    ou_off = (long long)d->layers[0].planes[1].offset;
+    py = (long long)d->layers[0].planes[0].pitch;
+    pu = (long long)d->layers[0].planes[1].pitch;
+    /* 着色器按 pitch==width 的紧凑行布局做字节寻址（实测 1920/1280 均满足） */
+    if (py != w || pu != w || oy_off != 0 || ou_off != 0) {
+        g12b_gpu_fail("layout", (int)py, (int)pu);
+        return;
+    }
+    if ((w & 3) || (h & 3) || (tw & 3) || (th & 3) || tw < 4 || th < 4) {
+        g12b_gpu_fail("align", tw, th);
+        return;
+    }
+    if (sy < (size_t)(w * h) || su < (size_t)(w * (h / 2))) {
+        g12b_gpu_fail("size", (int)sy, (int)su);
+        return;
+    }
+    (void)i;
+
+    pthread_mutex_lock(&g_vk_mu);
+    if (g_vk_init() != 0) {
+        g12b_gpu_fail("vkinit", w, h);
+        goto out_unlock;
+    }
+    blk = g_vk_blk_get(&g_vk, tw, th);
+    if (!blk) {
+        g12b_gpu_fail("pool", tw, th);
+        goto out_unlock;
+    }
+    mt = g_vk_import_cached(&g_vk, fd_y, (VkDeviceSize)sy, &by, &my, &temp_y);
+    if (mt) {
+        g12b_gpu_fail("importY", mt, (int)sy);
+        blk->in_use = 0;
+        goto out_unlock;
+    }
+    mt = g_vk_import_cached(&g_vk, fd_uv, (VkDeviceSize)su, &buv, &muv, &temp_uv);
+    if (mt) {
+        g12b_gpu_fail("importUV", mt, (int)su);
+        if (temp_y) { vkDestroyBuffer(g_vk.dev, by, NULL); vkFreeMemory(g_vk.dev, my, NULL); }
+        by = VK_NULL_HANDLE; my = VK_NULL_HANDLE; temp_y = 0;
+        blk->in_use = 0;
+        goto out_unlock;
+    }
+
+    dbi[0].buffer = by; dbi[0].offset = 0; dbi[0].range = VK_WHOLE_SIZE;
+    dbi[1].buffer = blk->y; dbi[1].offset = 0; dbi[1].range = VK_WHOLE_SIZE;
+    dbi[2].buffer = buv; dbi[2].offset = 0; dbi[2].range = VK_WHOLE_SIZE;
+    dbi[3].buffer = blk->uv; dbi[3].offset = 0; dbi[3].range = VK_WHOLE_SIZE;
+    memset(wds, 0, sizeof(wds));
+    for (i = 0; i < 4; i++) {
+        wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = (i < 2) ? g_vk.dsets[0] : g_vk.dsets[1];
+        wds[i].dstBinding = (i < 2) ? (uint32_t)i : (uint32_t)(i - 2);
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(g_vk.dev, 4, wds, 0, NULL);
+
+    pc[0] = (uint32_t)w; pc[1] = (uint32_t)h; pc[2] = (uint32_t)tw; pc[3] = (uint32_t)th;
+    memset(&cbi, 0, sizeof(cbi));
+    cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    vkResetCommandBuffer(g_vk.cmd, 0);
+    r = vkBeginCommandBuffer(g_vk.cmd, &cbi);
+    if (r != VK_SUCCESS) {
+        g12b_gpu_fail("vkbegin", (int)r, 0);
+        goto free_import;
+    }
+    vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.py);
+    vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pl, 0, 1, &g_vk.dsets[0], 0, NULL);
+    vkCmdPushConstants(g_vk.cmd, g_vk.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+    vkCmdDispatch(g_vk.cmd, ((uint32_t)(tw / 4) + 63u) / 64u, (uint32_t)th, 1);
+    vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.puv);
+    vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pl, 0, 1, &g_vk.dsets[1], 0, NULL);
+    vkCmdPushConstants(g_vk.cmd, g_vk.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+    vkCmdDispatch(g_vk.cmd, ((uint32_t)(tw / 4) + 63u) / 64u, (uint32_t)(th / 2), 1);
+    memset(bmb, 0, sizeof(bmb));
+    for (i = 0; i < 2; i++) {
+        bmb[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bmb[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        bmb[i].dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        bmb[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb[i].buffer = i ? blk->uv : blk->y;
+        bmb[i].offset = 0;
+        bmb[i].size = VK_WHOLE_SIZE;
+    }
+    vkCmdPipelineBarrier(g_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 0, NULL, 2, bmb, 0, NULL);
+    r = vkEndCommandBuffer(g_vk.cmd);
+    if (r != VK_SUCCESS) {
+        g12b_gpu_fail("vkend", (int)r, 0);
+        goto free_import;
+    }
+    vkResetFences(g_vk.dev, 1, &g_vk.fence);
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_vk.cmd;
+    r = vkQueueSubmit(g_vk.q, 1, &si, g_vk.fence);
+    if (r != VK_SUCCESS) {
+        g12b_gpu_fail("vksubmit", (int)r, 0);
+        goto free_import;
+    }
+    r = vkWaitForFences(g_vk.dev, 1, &g_vk.fence, VK_TRUE, 5000000000ULL);
+    if (r != VK_SUCCESS) {
+        g12b_gpu_fail("vkwait", (int)r, 0);
+        g_vk.state = -1;
+        goto free_import;
+    }
+
+    nv = g12b_find_pixfmt("nv12");
+    if (nv < 0) {
+        g12b_gpu_fail("pixfmt", 0, 0);
+        goto free_import;
+    }
+    nf = tm_alloc();
+    if (!nf) {
+        g12b_gpu_fail("frame", 0, 0);
+        goto free_import;
+    }
+    if (tm_copyprops) tm_copyprops(nf, frame);
+    {
+        struct tm_frame_min *o = (struct tm_frame_min *)nf;
+
+        o->format = nv;
+        o->width = tw;
+        o->height = th;
+        for (i = 0; i < 8; i++) { o->data[i] = NULL; o->linesize[i] = 0; }
+        o->data[0] = blk->yptr;
+        o->data[1] = blk->uvptr;
+        o->linesize[0] = tw;
+        o->linesize[1] = tw;
+        o->extended_data = o->data;
+    }
+    sctx = (struct g12b_scale_ctx *)calloc(1, sizeof(*sctx));
+    if (!sctx) {
+        g12b_gpu_fail("ctx", 0, 0);
+        goto free_frame;
+    }
+    sctx->blk = blk;
+    ref = gb_bcreate(blk->yptr, (size_t)blk->ysz, g12b_scale_free_cb, sctx, 0);
+    if (!ref) {
+        g12b_gpu_fail("bufref", 0, 0);
+        free(sctx);
+        goto free_frame;
+    }
+    ((struct g12b_frame_bufs *)nf)->buf[0] = ref;
+    sctx = NULL; blk = NULL;   /* 所有权交给 AVFrame */
+    tm_unref(frame);
+    tm_moveref(frame, nf);
+    tm_free(&nf);
+    g_sc_frames++;
+    if (hb_debug() && (g_sc_frames == 1 || g_sc_frames % 100 == 0))
+        fprintf(stderr, "[oes_hdr_fix] scale GPU 缩放 %lu 帧（%dx%d -> %dx%d，失败 %lu）\n",
+                g_sc_frames, w, h, tw, th, g_sc_fail);
+    if (temp_y && by) { vkDestroyBuffer(g_vk.dev, by, NULL); vkFreeMemory(g_vk.dev, my, NULL); }
+    if (temp_uv && buv) { vkDestroyBuffer(g_vk.dev, buv, NULL); vkFreeMemory(g_vk.dev, muv, NULL); }
+    by = VK_NULL_HANDLE; buv = VK_NULL_HANDLE; my = VK_NULL_HANDLE; muv = VK_NULL_HANDLE;
+    pthread_mutex_unlock(&g_vk_mu);
+    return;
+
+free_frame:
+    if (nf && tm_free) tm_free(&nf);
+free_import:
+    if (temp_y && by) { vkDestroyBuffer(g_vk.dev, by, NULL); vkFreeMemory(g_vk.dev, my, NULL); }
+    if (temp_uv && buv) { vkDestroyBuffer(g_vk.dev, buv, NULL); vkFreeMemory(g_vk.dev, muv, NULL); }
+    by = VK_NULL_HANDLE; buv = VK_NULL_HANDLE; my = VK_NULL_HANDLE; muv = VK_NULL_HANDLE;
+    if (blk) blk->in_use = 0;
+out_unlock:
+    pthread_mutex_unlock(&g_vk_mu);
+}
+
+static void g12b_bridge_convert(void *frame)
+{
+    struct tm_frame_min *f = (struct tm_frame_min *)frame;
+    int drm, nv, w, h, oy, ou, i;
+    g12b_desc_t *d;
+    int fd_y, fd_uv;
+    size_t sy, su;
+    long long oy_off, ou_off, py, pu;
+    unsigned char *ym = MAP_FAILED, *um = MAP_FAILED;
+    struct g12b_bridge_ctx *c = NULL;
+    void *nf = NULL, *ref = NULL;
+
+    if (!frame || !g12b_bridge_enabled() || !g12b_bridge_syms()) return;
+    drm = g12b_find_pixfmt("drm_prime");
+    if (drm < 0 || f->format != drm) return;
+    w = f->width; h = f->height;
+    if (w <= 0 || h <= 0 || (w & 1) || (h & 1)) return;
+    d = (g12b_desc_t *)f->data[0];
+    if (!d || d->nb_objects < 2 || d->nb_layers < 1) return;
+    if (d->layers[0].format != 0x3231564eu || d->layers[0].nb_planes != 2) return;
+    oy = d->layers[0].planes[0].object_index;
+    ou = d->layers[0].planes[1].object_index;
+    if (oy < 0 || ou < 0 || oy >= d->nb_objects || ou >= d->nb_objects || oy == ou) return;
+    if (d->objects[oy].format_modifier || d->objects[ou].format_modifier) return;
+    fd_y = d->objects[oy].fd; fd_uv = d->objects[ou].fd;
+    sy = d->objects[oy].size; su = d->objects[ou].size;
+    oy_off = (long long)d->layers[0].planes[0].offset;
+    ou_off = (long long)d->layers[0].planes[1].offset;
+    py = (long long)d->layers[0].planes[0].pitch;
+    pu = (long long)d->layers[0].planes[1].pitch;
+    if (fd_y < 0 || fd_uv < 0 || py < w || pu < w) return;
+    if (oy_off < 0 || ou_off < 0) return;
+    if (sy < (size_t)(oy_off + py * h) || su < (size_t)(ou_off + pu * (h / 2))) return;
+
+    /* 目标尺寸与源不同（如 720p 档）：走 GPU 硬件缩放，输出新 NV12 帧 */
+    if (g_g12b_target_w > 0 && g_g12b_target_h > 0 &&
+        (g_g12b_target_w != w || g_g12b_target_h != h)) {
+        g12b_gpu_scale(frame, w, h, g_g12b_target_w, g_g12b_target_h);
+        return;
+    }
+
+    ym = mmap(NULL, sy, PROT_READ | PROT_WRITE, MAP_SHARED, fd_y, 0);
+    if (ym == MAP_FAILED) {
+        if (gb_fail++ < 3) fprintf(stderr, "[oes_hdr_fix] bridge: mmap Y fail errno=%d\n", errno);
+        return;
+    }
+    um = mmap(NULL, su, PROT_READ | PROT_WRITE, MAP_SHARED, fd_uv, 0);
+    if (um == MAP_FAILED) {
+        if (gb_fail++ < 3) fprintf(stderr, "[oes_hdr_fix] bridge: mmap UV fail errno=%d\n", errno);
+        munmap(ym, sy);
+        return;
+    }
+
+    nv = g12b_find_pixfmt("nv12");
+    if (nv < 0) goto fail;
+    nf = tm_alloc();
+    if (!nf) goto fail;
+    if (tm_copyprops) tm_copyprops(nf, frame);
+    {
+        struct tm_frame_min *o = (struct tm_frame_min *)nf;
+
+        o->format = nv; o->width = w; o->height = h;
+        for (i = 0; i < 8; i++) { o->data[i] = NULL; o->linesize[i] = 0; }
+        o->data[0] = ym + oy_off;
+        o->data[1] = um + ou_off;
+        o->linesize[0] = (int)py;
+        o->linesize[1] = (int)pu;
+        o->extended_data = o->data;
+    }
+    c = (struct g12b_bridge_ctx *)calloc(1, sizeof(*c));
+    if (!c) goto fail;
+    c->ymap = ym; c->ysize = sy; c->uvmap = um; c->uvsize = su;
+    c->hold = gb_fclone(frame);
+    if (!c->hold) goto fail;
+    ref = gb_bcreate(ym, sy, g12b_bridge_free, c, 0);
+    if (!ref) goto fail;
+    ((struct g12b_frame_bufs *)nf)->buf[0] = ref;
+    c = NULL; ym = um = NULL;
+
+    tm_unref(frame);
+    tm_moveref(frame, nf);
+    tm_free(&nf);
+    gb_frames++;
+    gb_bytes += (unsigned long)sy + (unsigned long)su;
+    if (hb_debug() && (gb_frames == 1 || gb_frames % 100 == 0))
+        fprintf(stderr, "[oes_hdr_fix] bridge 直通 %lu 帧（%dx%d Y=%ld UV=%ld pitch=%lld/%lld）\n",
+                gb_frames, w, h, (long)sy, (long)su, py, pu);
+    return;
+fail:
+    if (ref && gb_bunref) gb_bunref(ref);
+    if (c) { g12b_bridge_free(c, NULL); ym = um = NULL; }
+    if (nf && tm_free) tm_free(&nf);
+    if (ym != MAP_FAILED) munmap(ym, sy);
+    if (um != MAP_FAILED) munmap(um, su);
+    if (gb_fail++ < 3) fprintf(stderr, "[oes_hdr_fix] bridge: fail（保持原帧）\n");
+}
+
 int av_buffersink_get_frame(void *ctx, void *frame) {
     static sink_get_fn real;
     int r;
@@ -2084,6 +3405,10 @@ int av_buffersink_get_frame(void *ctx, void *frame) {
         int should;
 
         r = real(ctx, frame);
+        if (r >= 0) {
+            if (g12b_bridge_enabled()) g12b_bridge_convert(frame);
+            else g12b_probe_dump(frame);
+        }
         b = sp_now();
         should = (r >= 0 && hb_tm_should(ctx, frame));
         if (should)
@@ -2127,6 +3452,10 @@ int av_buffersink_get_frame(void *ctx, void *frame) {
         return r;
     }
     r = real(ctx, frame);
+    if (r >= 0) {
+        if (g12b_bridge_enabled()) g12b_bridge_convert(frame);
+        else g12b_probe_dump(frame);
+    }
     if (r >= 0 && hb_tm_should(ctx, frame))
         hb_tm_convert(frame);
     return r;
@@ -2141,6 +3470,10 @@ int av_buffersink_get_frame_flags(void *ctx, void *frame, int flags) {
     if (!real)
         return -1;
     r = real(ctx, frame, flags);
+    if (r >= 0) {
+        if (g12b_bridge_enabled()) g12b_bridge_convert(frame);
+        else g12b_probe_dump(frame);
+    }
     if (r >= 0 && hb_tm_should(ctx, frame))
         hb_tm_convert(frame);
     return r;
